@@ -148,7 +148,8 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     title(fp, c, "Model And Runtime");
     opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
-        opt(fp, c, "--vision FILE", "Vision encoder GGUF for the selected model.");
+        opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Mistral 5.");
+        if (tool == DS4_HELP_DS4) opt(fp, c, "--image FILE", "Include an image with a one-shot prompt.");
     }
 #ifdef DS4_ROCM_BUILD
     opt(fp, c, "--metal | --rocm | --cpu", "Select the backend explicitly.");
@@ -213,6 +214,7 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_t
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
     para(fp, c, "GLM CLI and agent runs default to temperature 1.0, top-p 0.95, and min-p 0 unless those options are set explicitly.");
     opt(fp, c, "--think", "Use normal thinking mode (V4.1: effort 75).");
+    opt(fp, c, "--think-low", "Use low reasoning effort on Mistral 5 or Qwen.");
     opt(fp, c, "--think-max", "Use maximum thinking (V4.1: 100; V4: requires ctx >= 393216).");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT)
         opt(fp, c, "--think-level N", "V4.1 thinking effort, 1..100; 0 disables thinking.");

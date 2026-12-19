@@ -3729,7 +3729,7 @@ struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_IQ4_XS> {
 
 template <ggml_type type, int mmq_x, bool need_check, bool fixup>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
-        const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
+        const char * __restrict__ x, const int64_t first_block, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop,
@@ -3737,6 +3737,14 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ epilogue_gate, const float * __restrict__ epilogue_weights,
         float * __restrict__ epilogue_mid, half * __restrict__ epilogue_mid_h,
         const float epilogue_clamp) {
+
+    // A Mistral 5 Flash expert spans 344,064 MXFP4 blocks. Above
+    // 6,241 cache slots a signed block index can wrap. Rebase once per
+    // tile, keeping the small indices used by the inner loop unchanged.
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        x += first_block * sizeof(block_mxfp4);
+    }
+    const int offset_x = type == GGML_TYPE_MXFP4 ? 0 : (int)first_block;
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = mmq_get_nwarps_device();
@@ -3960,8 +3968,11 @@ static __global__ void mul_mat_q(
     }
     __syncthreads();
 
-    // On non-CDNA AMD or old CUDA the performance with stream-k was worse, use conventional tiling instead:
-#if (defined(GGML_USE_HIP) && !defined(CDNA)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+    // Stream-k always launches a 1D grid. Honor the host's XY fallback
+    // on newer GPUs too when the flattened work index would overflow.
+#if (!defined(GGML_USE_HIP) || defined(CDNA)) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    if (gridDim.y > 1 || gridDim.z > 1)
+#endif
     {
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
@@ -4014,7 +4025,7 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*mmq_y - 1;
         const int tile_y_max_j = col_diff - jt*mmq_x - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*mmq_y*stride_row_x;
+        const int64_t offset_x = (int64_t)fastdiv(wt, sample_ratio)*stride_sample_x + (int64_t)fastdiv(zt, channel_ratio)*stride_channel_x + it*mmq_y*stride_row_x;
 
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, mmq_x, need_check, fixup>
@@ -4027,7 +4038,6 @@ static __global__ void mul_mat_q(
              epilogue_clamp);
         return;
     }
-#endif // (defined(GGML_USE_HIP) && !defined(CDNA4) && !defined(CDNA3)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
 
     constexpr int ITER_K          = get_iter_k(type);
     constexpr int blocks_per_iter = ITER_K / qk;
@@ -4105,7 +4115,7 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*mmq_y - 1;
         const int tile_y_max_j = col_diff - jt*mmq_x - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*mmq_y*stride_row_x;
+        const int64_t offset_x = (int64_t)fastdiv(wt, sample_ratio)*stride_sample_x + (int64_t)fastdiv(zt, channel_ratio)*stride_channel_x + it*mmq_y*stride_row_x;
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, mmq_x, need_check, fixup>
@@ -4179,7 +4189,7 @@ static __global__ void mul_mat_q(
     const int tile_x_max_i = nrows_x  - it*mmq_y - 1;
     const int tile_y_max_j = col_diff - jt*mmq_x - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*mmq_y*stride_row_x;
+    const int64_t offset_x = (int64_t)fastdiv(wt, sample_ratio)*stride_sample_x + (int64_t)fastdiv(zt, channel_ratio)*stride_channel_x + it*mmq_y*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, mmq_x, need_check, fixup>
@@ -4534,7 +4544,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
 #endif
 
-    if (!args.use_stream_k) {
+    // SSD MoE uses cache slots as channels. The product can exceed the
+    // stream-k 30-bit work index even though each grid dimension is small.
+    // In that case use ordinary XY tiling, which has no flattened index.
+    const uint64_t k_blocks = (uint64_t)ntx * nty * ntzw * blocks_per_ne00_fd.z;
+    if (!args.use_stream_k || k_blocks >= (UINT64_C(1) << 30)) {
         if (args.nrows_x % mmq_y == 0) {
             constexpr bool need_check = false;
             mul_mat_q<type, mmq_x, need_check><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
@@ -4566,8 +4580,6 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
     const dim3 block_nums_stream_k(GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
-
-    GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 

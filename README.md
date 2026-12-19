@@ -8,6 +8,7 @@ can actually own). To reach this goal, we are building
 a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
 **DeepSeek V4.1 Flash** (Metal, CUDA text inference, and ROCm on Strix Halo),
+**[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)** (text and vision on Metal, CUDA and ROCm),
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
 **DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo). The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
@@ -171,6 +172,11 @@ and setup.
 
 With the matching encoder passed as `--vision FILE`, use `/read image.png`
 in the CLI or `view_image` in the native agent.
+
+For [Mistral 5](docs/MODELS.md#mistral-5), run `./download_model.sh mistral5`
+to compare the files before downloading anything. On a 128 GB machine
+I'd start with `./download_model.sh mistral5-nano-best`. On a 64 GB Mac
+I'd use `mistral5-nano-balanced`. Both have the image encoder built in.
 
 Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
 with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.

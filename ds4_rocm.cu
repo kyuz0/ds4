@@ -205,6 +205,8 @@ extern "C" int ds4_gpu_dspark_gfx1151_fast_path(void) {
 /* ROCm V4.1 operations are provided by ds4_rocm_v41.cuh above. */
 
 #include "rocm/ds4_rocm_qwen4.cuh"
+static hipStream_t cuda_decode_stream(void) { return nullptr; }
+#include "ds4_mistral5_cuda.cuh"
 
 #include "rocm/ds4_rocm_tp.cuh"
 
