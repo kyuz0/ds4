@@ -3,6 +3,10 @@
  * right after ds4_qwen4_cuda.cuh / rocm/ds4_rocm_qwen4.cuh so model
  * residency, streams, and multi-quant dot products are shared verbatim. */
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <type_traits>
+#endif
+
 namespace m5_gpu {
 
 #ifdef __HIP_PLATFORM_AMD__
@@ -934,10 +938,11 @@ __global__ void dense_gemv_kernel(float *out, const char *W, const float *x,
 }
 
 #ifdef __HIP_PLATFORM_AMD__
-/* MXFP4 weights are exact BF16 numbers. Split a float activation into
- * three BF16 terms so the matrix instructions see its low bits as well.
- * Accumulate the three products separately in FP32 before adding them. */
-__global__ __launch_bounds__(128) void expert_mx_wmma(float *out, const float *x,
+/* MXFP4 is exact in BF16. Use three BF16 terms for its activation.
+ * For Q2_K split both operands and keep the leading product and both
+ * first-order corrections. The residual product is omitted in fast mode. */
+template<unsigned TYPE>
+__global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
         const int *lists, const int *counts, const int *slots, const char *weights,
         unsigned T, unsigned top_k, unsigned cols, unsigned rows, uint64_t stride, bool up, float clamp) {
     using b16 = __bf16 __attribute__((ext_vector_type(16)));
@@ -949,7 +954,9 @@ __global__ __launch_bounds__(128) void expert_mx_wmma(float *out, const float *x
     const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     const unsigned r0 = blockIdx.x * 64;
     const char *base = weights + ((uint64_t)slot * rows + r0) * stride;
-    __shared__ __bf16 w[64][40], a[3][16][40];
+    constexpr int nw = TYPE == 10 ? 2 : 1;
+    constexpr int nx = TYPE == 10 ? 2 : 3;
+    __shared__ __bf16 w[nw][64][40], a[nx][16][40];
     for (unsigned first = blockIdx.z * 16; first < count; first += 16 * gridDim.z) {
         const unsigned item = first + tid / 8;
         const unsigned p = item < count ? list[item] : 0;
@@ -962,27 +969,49 @@ __global__ __launch_bounds__(128) void expert_mx_wmma(float *out, const float *x
             for (unsigned i = 0; i < 4; i++) {
                 float f = ((const float *)&v)[i];
 #pragma unroll
-                for (int j = 0; j < 3; j++) {
+                for (int j = 0; j < nx; j++) {
                     const __bf16 part = (__bf16)f;
                     a[j][tid / 8][col + i] = part;
                     f -= (float)part;
                 }
             }
+            if (TYPE == 39) {
+                // Columns c and c+16 use the two nibbles of the same bytes.
+                // Give both to one lane so it can reuse the packed word and scale.
+                const unsigned c = (tid % 4) * 4;
 #pragma unroll
-            for (unsigned r = tid / 8; r < 64; r += 16) {
-                const float4 b = value4<39>(base + r * stride, k + col, nullptr, nullptr);
+                for (unsigned r = tid / 4; r < 64; r += 32) {
 #pragma unroll
-                for (unsigned i = 0; i < 4; i++) w[r][col+i] = (__bf16)((const float *)&b)[i];
+                    for (unsigned half = 0; half < 2; half++) {
+                        const unsigned off = c + 16 * half;
+                        const float4 b = value4<39>(base + r * stride, k + off, nullptr, nullptr);
+#pragma unroll
+                        for (unsigned i = 0; i < 4; i++) w[0][r][off+i] = (__bf16)((const float *)&b)[i];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (unsigned r = tid / 8; r < 64; r += 16) {
+                    const float4 b = value4<10>(base + r * stride, k + col, nullptr, nullptr);
+#pragma unroll
+                    for (unsigned i = 0; i < 4; i++) {
+                        const float f = ((const float *)&b)[i];
+                        const __bf16 part = (__bf16)f;
+                        w[0][r][col+i] = part;
+                        w[1][r][col+i] = (__bf16)(f - (float)part);
+                    }
+                }
             }
             __syncthreads();
 #pragma unroll
             for (unsigned i = 0; i < 32; i += 16) {
-                b16 wr;
-                __builtin_memcpy(&wr, &w[wave * 16 + lane % 16][i], sizeof(wr));
 #pragma unroll
                 for (unsigned j = 0; j < 3; j++) {
-                    b16 xr;
-                    __builtin_memcpy(&xr, &a[j][lane % 16][i], sizeof(xr));
+                    const unsigned wi = TYPE == 10 && j == 2 ? 1 : 0;
+                    const unsigned xi = wi ? 0 : j;
+                    b16 wr, xr;
+                    __builtin_memcpy(&wr, &w[wi][wave * 16 + lane % 16][i], sizeof(wr));
+                    __builtin_memcpy(&xr, &a[xi][lane % 16][i], sizeof(xr));
                     acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[j]);
                 }
             }
@@ -1109,6 +1138,27 @@ __global__ __launch_bounds__(128) void expert_mm_kernel(float *out, const float 
     }
 }
 
+// Each lane visits the same packed byte four times. Expand a full Q2_K
+// block together so those loads and the two FP16 factors can be reused.
+template<unsigned TYPE>
+__device__ __forceinline__ float expert_dot(const char *row, const float *x, unsigned n) {
+#if defined(__gfx1151__)
+    if (TYPE == 10 && n % 256 == 0) {
+        float acc = 0;
+        const unsigned lane = threadIdx.x & 31;
+        for (unsigned i = 0; i < n; i += 256) {
+#pragma unroll
+            for (unsigned j = 0; j < 8; j++) {
+                const unsigned col = i + j * 32 + lane;
+                acc = __builtin_fmaf(qwen4_rocm::value<10>(row, col), x[col], acc);
+            }
+        }
+        return qwen4_rocm::sum(acc);
+    }
+#endif
+    return dot<TYPE>(row, x, n);
+}
+
 /* 15. Multi-quant MoE experts up + clamped SqReLU */
 template<unsigned TYPE>
 __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
@@ -1122,7 +1172,7 @@ __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
     const int32_t ei = top_idx[tk];
     if (ei < 0) return;
     const uint32_t e = (uint32_t)ei;
-    const float v = dot<TYPE>(W_up + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
+    const float v = expert_dot<TYPE>(W_up + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
                               latent + (uint64_t)t * LD, LD);
     if ((threadIdx.x & 31u) == 0u) {
         h_out[(uint64_t)tk * FE + row] = clamp_sqreluf(v, clamp_scale);
@@ -1268,7 +1318,7 @@ __global__ void moe_down_accum_kernel(float *out, const float *h_in,
         const int32_t ei = top_idx[tk];
         if (ei < 0) continue;
         const uint32_t e = (uint32_t)ei;
-        const float v = dot<TYPE>(W_dn + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
+        const float v = expert_dot<TYPE>(W_dn + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
                                   h_in + (uint64_t)tk * FE, FE);
         acc += top_w[tk] * v;
     }
@@ -1698,12 +1748,17 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
     const char *w = pool ? (const char *)pool->ptr : m5_gpu::weight_ptr(map, size, offset, bytes);
     if (!w) return 0;
 #ifdef __HIP_PLATFORM_AMD__
-    if (type == 39 && ds4_rocm_is_gfx1151() && !g_quality_mode) {
+    const bool q2_tiles = type == 10 && !pool && pairs >= 16u * ne && cols % 256 == 0;
+    if ((type == 39 || q2_tiles) && ds4_rocm_is_gfx1151() && !g_quality_mode) {
         const dim3 tiles(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
-        m5_gpu::expert_mx_wmma<<<tiles, 128, 0, cuda_decode_stream()>>>(
-            (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
-            pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp);
-        return m5_gpu::ok_launch("Mistral 5 expert MXFP4 WMMA");
+        auto launch = [&](auto quant) {
+            m5_gpu::expert_wmma<decltype(quant)::value><<<tiles, 128, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
+                pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp);
+        };
+        if (q2_tiles) launch(std::integral_constant<unsigned, 10>{});
+        else launch(std::integral_constant<unsigned, 39>{});
+        return m5_gpu::ok_launch("Mistral 5 expert WMMA");
     }
 #else
     /* For mixed MXFP4/Q2_K use the usual CUDA MXFP4 product for up.
