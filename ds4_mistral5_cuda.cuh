@@ -19,7 +19,7 @@ using qwen4_rocm::block_sum;
 
 /* Each wave owns 16 vocabulary entries spaced 16384 apart. Keep the
  * best partial dot and finish the remaining columns for the draft only. */
-__global__ static void flash_draft_finish_kernel(float *scores, const char *w, const float *x) {
+__global__ static void flash_draft_finish_kernel(float *scores, const char *w, const float *x, unsigned cut) {
     const unsigned lane = threadIdx.x & 31;
     const unsigned group = blockIdx.x * 4 + (threadIdx.x >> 5);
     unsigned id = group + (lane & 15) * 16384;
@@ -36,7 +36,7 @@ __global__ static void flash_draft_finish_kernel(float *scores, const char *w, c
     const char *row = w + (uint64_t)id * 5984;
     float acc = 0.0f;
     #pragma unroll 2
-    for (unsigned i = 1408 + lane * 4; i < 5632; i += 128) {
+    for (unsigned i = cut + lane * 4; i < 5632; i += 128) {
         const char *b = row + (i / 32) * 34;
         const float scale = __half2float(*(const __half *)b);
         const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
@@ -54,31 +54,130 @@ __global__ static void flash_draft_finish_kernel(float *scores, const char *w, c
     }
 }
 
-/* Two Flash router rows share one weight load. Keep the 256-thread
- * accumulation and reduction order of single-token matmul_f32_kernel. */
-__global__ static void flash_router_pair_kernel(float *out, const float *w, const float *x) {
+/* Each input to the predictor is [enorm(next_embedding), hnorm(readout)].
+ * Avoid one device copy for each half-row of the interleaved matrix. */
+__global__ void flash_pair_norm_kernel(float *out, const float *tokens, const float *hidden,
+                                      const float *carry, const float *enorm, const float *hnorm,
+                                      unsigned dim, float eps) {
+    const unsigned t = blockIdx.x;
+    const bool h = blockIdx.y != 0;
+    const float *x = tokens + (uint64_t)t * dim;
+    if (h) {
+        if (!t && carry) x = carry;
+        else x = hidden + (uint64_t)(t - (carry != nullptr)) * dim;
+    }
+    const float *w = h ? hnorm : enorm;
+    float *y = out + ((uint64_t)t * 2 + h) * dim;
+    __shared__ float partial[8];
+    float ss = 0;
+    for (unsigned d = threadIdx.x; d < dim; d += blockDim.x) ss += x[d] * x[d];
+    const float inv = rsqrtf(block_sum(ss, partial) / (float)dim + eps);
+    for (unsigned d = threadIdx.x; d < dim; d += blockDim.x) y[d] = x[d] * inv * w[d];
+}
+
+/* The first slot holds the selected draft ID. Return its probability
+ * in the second slot so extending the draft needs no logits readback. */
+__global__ static void flash_draft_mass_kernel(int32_t *result, const float *scores) {
+    const unsigned tid = threadIdx.x;
+    const float best = scores[result[0]];
+    float v = 0;
+    #pragma unroll 4
+    for (unsigned i = tid; i < 262144; i += 512) {
+        const float d = scores[i] - best;
+        if (d >= -16.f) v += expf(d);
+    }
+    __shared__ float partial[16];
+    float mass = qwen4_rocm::sum(v);
+    if (!(tid & 31)) partial[tid >> 5] = mass;
+    __syncthreads();
+    if (tid < 32) {
+        mass = qwen4_rocm::sum(tid < 16 ? partial[tid] : 0.f);
+        if (!tid) result[1] = __float_as_int(1.f / mass);
+    }
+}
+
+/* A wave reads each packed weight for T query rows and reuses their
+ * activation vectors across O output rows. Keep the one-token dot and
+ * scale FMAs separate even when the compiler enables reassociation. */
+template<unsigned T, unsigned O, int UNROLL>
+__global__ __launch_bounds__(128) void flash_panel_q8(float *out, const char *__restrict__ w,
+        const float *__restrict__ x, unsigned K, unsigned M, uint64_t stride) {
+    const unsigned row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * O;
+    const unsigned lane = threadIdx.x & 31;
+    if (row >= M) return;
+    float acc[O][T] = {};
+    #pragma unroll UNROLL
+    for (unsigned i = lane * 4; i < K; i += 128) {
+        float4 v[T];
+        #pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            v[t] = *(const float4 *)(x + (uint64_t)t * K + i);
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < O; j++) {
+            const char *b = w + (uint64_t)(row + j) * stride + (i / 32) * 34;
+            const float scale = __half2float(*(const __half *)b);
+            const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
+            const unsigned q01 = q[0], q23 = q[1];
+            #pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                float d = (float)(int8_t)q01 * v[t].x;
+                d = __fmaf_rn((float)(int8_t)(q01 >> 8), v[t].y, d);
+                d = __fmaf_rn((float)(int8_t)q23, v[t].z, d);
+                d = __fmaf_rn((float)(int8_t)(q23 >> 8), v[t].w, d);
+                acc[j][t] = __fmaf_rn(d, scale, acc[j][t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < O; ++j) {
+        #pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float v = qwen4_rocm::sum(acc[j][t]);
+            if (!lane) out[t * M + row + j] = v;
+        }
+    }
+}
+
+template<class F>
+static void flash_verify_rows(unsigned rows, F launch) {
+    switch (rows) {
+    case 2: launch(std::integral_constant<unsigned, 2>{}); break;
+    case 3: launch(std::integral_constant<unsigned, 3>{}); break;
+    case 4: launch(std::integral_constant<unsigned, 4>{}); break;
+    case 5: launch(std::integral_constant<unsigned, 5>{}); break;
+    case 6: launch(std::integral_constant<unsigned, 6>{}); break;
+    case 7: launch(std::integral_constant<unsigned, 7>{}); break;
+    case 8: launch(std::integral_constant<unsigned, 8>{}); break;
+    }
+}
+
+/* Share each router weight across the proposed tokens. Match the
+ * single-token matmul_f32_kernel 256-thread reduction order. */
+template<unsigned N>
+__global__ static void flash_router_rows_kernel(float *out, const float *w, const float *x) {
     const unsigned tid = threadIdx.x, row = blockIdx.x;
-    float a = 0.0f, b = 0.0f;
+    float acc[N] = {};
     #pragma unroll 2
     for (unsigned i = tid; i < 5632; i += 256) {
         const float weight = w[row * 5632 + i];
-        a += weight * x[i];
-        b += weight * x[5632 + i];
+        #pragma unroll
+        for (unsigned t = 0; t < N; t++) acc[t] += weight * x[t * 5632 + i];
     }
-    __shared__ float partial[2][256];
-    partial[0][tid] = a;
-    partial[1][tid] = b;
+    __shared__ float partial[N][256];
+    #pragma unroll
+    for (unsigned t = 0; t < N; t++) partial[t][tid] = acc[t];
     __syncthreads();
     for (unsigned s = 128; s; s >>= 1) {
         if (tid < s) {
-            partial[0][tid] += partial[0][tid + s];
-            partial[1][tid] += partial[1][tid + s];
+            #pragma unroll
+            for (unsigned t = 0; t < N; t++) partial[t][tid] += partial[t][tid + s];
         }
         __syncthreads();
     }
     if (!tid) {
-        out[row] = partial[0][0];
-        out[512 + row] = partial[1][0];
+        #pragma unroll
+        for (unsigned t = 0; t < N; t++) out[t * 512 + row] = partial[t][0];
     }
 }
 
@@ -379,8 +478,8 @@ __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0,
         out[(uint64_t)t * C + c] = siluf(acc);
         for (uint32_t j = 0; j + 1u < ht; j++) hbuf[j] = hbuf[j + 1u];
         if (ht > 0) hbuf[ht - 1u] = cur;
-        if (t == 0u && hist_snap_t0) {
-            for (uint32_t j = 0; j < ht; j++) hist_snap_t0[(uint64_t)j * C + c] = hbuf[j];
+        if (hist_snap_t0 && t + 1 < T) {
+            for (uint32_t j = 0; j < ht; j++) hist_snap_t0[((uint64_t)t * ht + j) * C + c] = hbuf[j];
         }
     }
     for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = hbuf[j];
@@ -414,9 +513,9 @@ __global__ void gdp_scan_warp_kernel(float *out, float *state, float *snap,
             sx += key.x * delta; sy += key.y * delta;
             sz += key.z * delta; sw += key.w * delta;
         }
-        /* A rejected MTP draft needs the state just after token zero. */
-        if (snap && !t) {
-            float *saved = snap + (base - state);
+        /* Save every prefix that may survive a partial rejection. */
+        if (snap && t + 1 < T) {
+            float *saved = snap + (uint64_t)t * H * 128u * 64u + (base - state);
             saved[0] = sx; saved[64] = sy; saved[128] = sz; saved[192] = sw;
         }
         float4 query = q[row * 32u + lane];
@@ -1286,6 +1385,92 @@ __device__ __forceinline__ float expert_dot(const char *row, const float *x, uns
 }
 
 #ifdef __HIP_PLATFORM_AMD__
+/* Each byte is a route position plus one. The first, fifth, ... use of
+ * an expert owns the next group, even if its rank changes between rows.
+ * At most 8 tokens * 10 routes fit in the shared list. */
+__global__ static void flash_route_groups(uint32_t *groups, const int *ids, unsigned n) {
+    __shared__ int experts[80];
+    const unsigned p = threadIdx.x;
+    if (p < n) experts[p] = ids[p];
+    __syncthreads();
+    if (p >= n) return;
+    const int e = experts[p];
+    unsigned rank = 0;
+    for (unsigned j = 0; j < p; j++) rank += experts[j] == e;
+    uint32_t word = 0;
+    if (e >= 0 && !(rank & 3u)) {
+        word = p + 1;
+        unsigned shift = 8;
+        for (unsigned j = p + 1; j < n && shift < 32; j++) {
+            if (experts[j] == e) {
+                word |= (j + 1) << shift;
+                shift += 8;
+            }
+        }
+    }
+    groups[p] = word;
+}
+
+template<bool UP, int B>
+__device__ __forceinline__ void flash_q2_group_dot(float *dst, const float *src,
+        const char *weights, unsigned row, uint32_t word, float clamp) {
+    constexpr unsigned K = UP ? 1536 : 7168;
+    constexpr unsigned N = UP ? 7168 : 1536;
+    const unsigned lane = threadIdx.x & 31;
+    float acc[B] = {};
+    unsigned tk[B];
+    const float *x[B];
+    #pragma unroll
+    for (int r = 0; r < B; r++) {
+        tk[r] = ((word >> (8 * r)) & 255u) - 1;
+        x[r] = src + (UP ? tk[r] / 10 : tk[r]) * K;
+    }
+    #pragma unroll 2
+    for (unsigned i = 0; i < K; i += 256) {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) {
+            const unsigned col = i + 32 * j + lane;
+            const float val = qwen4_rocm::value<10>(weights, col);
+            #pragma unroll
+            for (int r = 0; r < B; r++) acc[r] = __builtin_fmaf(val, x[r][col], acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < B; r++) {
+        const float v = qwen4_rocm::sum(acc[r]);
+        if (!lane) dst[tk[r] * N + row] = UP ? clamp_sqreluf(v, clamp) : v;
+    }
+}
+
+template<bool UP>
+__global__ __launch_bounds__(128) void flash_grouped_q2(float *dst, const float *src,
+        const uint32_t *groups, const int *ids, const char *w, float clamp) {
+    const unsigned p = blockIdx.y;
+    const uint32_t word = groups[p];
+    if (!word) return;
+    constexpr unsigned K = UP ? 1536 : 7168;
+    constexpr unsigned N = UP ? 7168 : 1536;
+    const unsigned row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const char *weights = w + ((uint64_t)ids[p] * N + row) * (K / 256 * 84);
+    if (word < (1u << 8))       flash_q2_group_dot<UP, 1>(dst, src, weights, row, word, clamp);
+    else if (word < (1u << 16)) flash_q2_group_dot<UP, 2>(dst, src, weights, row, word, clamp);
+    else if (word < (1u << 24)) flash_q2_group_dot<UP, 3>(dst, src, weights, row, word, clamp);
+    else                        flash_q2_group_dot<UP, 4>(dst, src, weights, row, word, clamp);
+}
+
+/* The down projection must accumulate contributions in router order. */
+__global__ static void flash_grouped_reduce(float *out, const float *part,
+        const int *ids, const float *weights) {
+    const unsigned row = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
+    float acc = 0;
+    #pragma unroll
+    for (unsigned k = 0; k < 10; ++k) {
+        const unsigned p = t * 10 + k;
+        if (ids[p] >= 0) acc = __builtin_fmaf(weights[p], part[p * 1536 + row], acc);
+    }
+    out[t * 1536 + row] = acc;
+}
+
 /* Two waves per row compute independent expert dots. The first lane
  * combines them in the same route order as the serial down projection. */
 __global__ static void flash_down_split_kernel(float *out, const float *h_in,
@@ -1651,7 +1836,7 @@ extern "C" int ds4_gpu_m5_conv1d_silu_tensor(
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * channels * sizeof(float)) ||
         !m5_gpu::has_bytes(x, (uint64_t)n_tokens * channels * sizeof(float)) ||
         !m5_gpu::has_bytes(hist, (uint64_t)ht * channels * sizeof(float)) ||
-        (hist_snap_t0 && !m5_gpu::has_bytes(hist_snap_t0, (uint64_t)ht * channels * sizeof(float)))) return 0;
+        (hist_snap_t0 && !m5_gpu::has_bytes(hist_snap_t0, (uint64_t)(n_tokens - 1u) * ht * channels * sizeof(float)))) return 0;
     const float *cw = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_offset, (uint64_t)channels * conv_k * sizeof(float));
     if (!cw) return 0;
     const uint32_t tiles = conv_k == 4 && n_tokens >= 16 && !hist_snap_t0 ? (n_tokens + 7) / 8 : 1;
@@ -1676,7 +1861,7 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
     if (!al || !db) return 0;
     if (!m5_gpu::has_bytes(o_out, (uint64_t)n_tokens * v_heads * v_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
-        (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
+        (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)(n_tokens - 1u) * v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
     /* On CUDA the per-head kernel is already as fast for one or two
      * tokens. Keep its reduction order for those short calls. */
     if (
@@ -1692,6 +1877,7 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
             n_tokens, v_heads, decay_lower_bound);
         return m5_gpu::ok_launch("Mistral 5 gdp_scan_warp");
     }
+    if (S_snap_t0 && n_tokens > 2u) return 0;
     m5_gpu::gdp_scan_kernel<<<v_heads, v_head_dim, 0, cuda_decode_stream()>>>(
         (float *)o_out->ptr, (float *)S_buf->ptr,
         S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
@@ -1748,7 +1934,11 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
         !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * sizeof(float))) return 0;
     if (!m5_gpu::g_m5_d_pos0 && max_seq <= top_k) return 1;
-    if (!m5_gpu::g_m5_d_pos0 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+    if (!m5_gpu::g_m5_d_pos0 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)
+#ifdef __HIP_PLATFORM_AMD__
+        && !(n_tokens == 8 && idx_heads == 8 && ds4_rocm_is_gfx1151())
+#endif
+        ) {
         const uint32_t cols = (max_seq + 31u) / 32u;
         if (idx_heads == 4) {
             const dim3 tiles(cols, (n_tokens + 31u) / 32u);
@@ -1769,11 +1959,14 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
                 (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
         }
 #ifdef __HIP_PLATFORM_AMD__
-    } else if (n_tokens == 2 && idx_heads == 8 && idx_head_dim == 128 && ds4_rocm_is_gfx1151()) {
+    } else if (n_tokens >= 2 && n_tokens <= 8 && idx_heads == 8 && idx_head_dim == 128 && ds4_rocm_is_gfx1151()) {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
-        m5_gpu::dsa_scores_pair<2><<<(span + 31u) / 32u, 256, 0, cuda_decode_stream()>>>(
-            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
-            (const float *)idx_k->ptr, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
+        auto launch = [&](auto n) {
+            m5_gpu::dsa_scores_pair<decltype(n)::value><<<(span + 31u) / 32u, 256, 0, cuda_decode_stream()>>>(
+                (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
+                (const float *)idx_k->ptr, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
+        };
+        m5_gpu::flash_verify_rows(n_tokens, launch);
 #endif
     } else {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
@@ -1799,7 +1992,12 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float))) return 0;
     const bool paired = head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32;
     const unsigned parts = 8;
-    const bool split = head_dim == 256 && n_tokens <= 2 &&
+    const bool split = head_dim == 256 &&
+#ifdef __HIP_PLATFORM_AMD__
+        (n_tokens <= 2 || (n_tokens <= 8 && n_heads == 32 && n_kv_heads == 1 && ds4_rocm_is_gfx1151())) &&
+#else
+        n_tokens <= 2 &&
+#endif
         m5_gpu::has_bytes(scratch, (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float));
     const dim3 grid(paired ? n_heads / 2 : n_heads, n_tokens, split ? parts : 1);
 #define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<<grid, head_dim, 0, cuda_decode_stream()>>>( \
@@ -1957,6 +2155,34 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
 #undef M5_PRODUCT
     return m5_gpu::ok_launch("Mistral 5 expert_mm");
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+extern "C" int ds4_gpu_m5_flash_q2_group(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *h, ds4_gpu_tensor *part, ds4_gpu_tensor *groups,
+        const ds4_gpu_tensor *latent, const ds4_gpu_tensor *idx, const ds4_gpu_tensor *wt,
+        const void *map, uint64_t size, uint64_t up_off, uint64_t dn_off, uint32_t T, float clamp) {
+    constexpr uint64_t bytes = 512ull * 7168 * 1536 / 256 * 84;
+    if (T < 2 || T > 8 || !ds4_rocm_is_gfx1151()) return 0;
+    if (!m5_gpu::has_bytes(out, T * 1536 * 4) || !m5_gpu::has_bytes(h, T * 10 * 7168 * 4) ||
+        !m5_gpu::has_bytes(part, T * 10 * 1536 * 4) || !m5_gpu::has_bytes(groups, T * 10 * 4) ||
+        !m5_gpu::has_bytes(latent, T * 1536 * 4) || !m5_gpu::has_bytes(idx, T * 10 * 4) ||
+        !m5_gpu::has_bytes(wt, T * 10 * 4)) return 0;
+    const char *up = m5_gpu::weight_ptr(map, size, up_off, bytes);
+    const char *dn = m5_gpu::weight_ptr(map, size, dn_off, bytes);
+    if (!up || !dn) return 0;
+    const int *ids = (const int *)idx->ptr;
+    auto stream = cuda_decode_stream();
+    auto *list = (uint32_t *)groups->ptr;
+    m5_gpu::flash_route_groups<<<1, 128, 0, stream>>>(list, ids, T * 10);
+    m5_gpu::flash_grouped_q2<true><<<dim3(1792, T * 10), 128, 0, stream>>>(
+        (float *)h->ptr, (const float *)latent->ptr, list, ids, up, clamp);
+    m5_gpu::flash_grouped_q2<false><<<dim3(384, T * 10), 128, 0, stream>>>(
+        (float *)part->ptr, (const float *)h->ptr, list, ids, dn, clamp);
+    m5_gpu::flash_grouped_reduce<<<dim3(12, T), 128, 0, stream>>>(
+        (float *)out->ptr, (const float *)part->ptr, ids, (const float *)wt->ptr);
+    return m5_gpu::ok_launch("Mistral 5 Flash grouped Q2_K");
+}
+#endif
 
 extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
@@ -2120,8 +2346,34 @@ extern "C" int ds4_gpu_m5_project_q8_tensor(
 #endif
 
 #ifdef __HIP_PLATFORM_AMD__
+extern "C" int ds4_gpu_m5_flash_pair_norm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *emb, const ds4_gpu_tensor *hidden,
+        const ds4_gpu_tensor *previous, uint32_t previous_rows,
+        const void *map, uint64_t size, uint64_t enorm, uint64_t hnorm,
+        uint32_t rows, uint32_t dim, float eps) {
+    const uint64_t stride = (uint64_t)dim * sizeof(float);
+    if (!rows || dim != 5632 || !m5_gpu::has_bytes(out, 2u * stride * rows) ||
+        !m5_gpu::has_bytes(emb, stride * rows) || !m5_gpu::has_bytes(hidden, stride * rows) ||
+        (previous_rows && !m5_gpu::has_bytes(previous, stride * previous_rows))) return 0;
+    const float *e = (const float *)m5_gpu::weight_ptr(map, size, enorm, stride);
+    const float *h = (const float *)m5_gpu::weight_ptr(map, size, hnorm, stride);
+    if (!e || !h) return 0;
+    const float *prev = previous_rows ? (const float *)previous->ptr + (previous_rows - 1u) * dim : NULL;
+    m5_gpu::flash_pair_norm_kernel<<<dim3(rows, 2), 256, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, (const float *)emb->ptr, (const float *)hidden->ptr, prev, e, h, dim, eps);
+    return m5_gpu::ok_launch("Mistral 5 Flash MTP input");
+}
+
+extern "C" int ds4_gpu_m5_flash_mass_tensor(ds4_gpu_tensor *arg, const ds4_gpu_tensor *scores) {
+    if (!m5_gpu::has_bytes(arg, 2 * sizeof(int32_t)) ||
+        !m5_gpu::has_bytes(scores, 262144 * sizeof(float))) return 0;
+    m5_gpu::flash_draft_mass_kernel<<<1, 512, 0, cuda_decode_stream()>>>(
+        (int32_t *)arg->ptr, (const float *)scores->ptr);
+    return m5_gpu::ok_launch("Mistral 5 Flash draft confidence");
+}
+
 extern "C" int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-        const void *model_map, uint64_t model_size, uint64_t w_offset) {
+        const void *model_map, uint64_t model_size, uint64_t w_offset, int wide_mtp) {
     constexpr unsigned V = 262144, E = 5632, stride = E / 32 * 34;
     if (!m5_gpu::has_bytes(out, V * sizeof(float)) ||
         !m5_gpu::has_bytes(x, E * sizeof(float)) || ((uintptr_t)x->ptr & 15u)) return 0;
@@ -2132,9 +2384,12 @@ extern "C" int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     if (g_quality_mode || !ds4_rocm_is_gfx1151()) {
         qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, cuda_decode_stream()>>>(scores, w, input, 1, E, V, stride);
     } else {
-        qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, cuda_decode_stream()>>>(scores, w, input, 1, E/4, V, stride);
+        /* The screen ranks draft candidates only. Each survivor still
+         * consumes all E columns. The target always evaluates every ID. */
+        const unsigned cut = wide_mtp ? 768u : E / 4;
+        qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, cuda_decode_stream()>>>(scores, w, input, 1, cut, V, stride);
         if (!m5_gpu::ok_launch("Mistral 5 draft screen")) return 0;
-        m5_gpu::flash_draft_finish_kernel<<<V/64, 128, 0, cuda_decode_stream()>>>(scores, w, input);
+        m5_gpu::flash_draft_finish_kernel<<<V/64, 128, 0, cuda_decode_stream()>>>(scores, w, input, cut);
     }
     return m5_gpu::ok_launch("Mistral 5 draft head");
 }
@@ -2164,10 +2419,23 @@ extern "C" int ds4_gpu_m5_dense_gemv_tensor(
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_offset, (uint64_t)out_dim * stride);
     if (!W) return 0;
 #ifdef __HIP_PLATFORM_AMD__
-    if (weight_type == 0 && in_dim == 5632 && out_dim == 512 && n_tokens == 2) {
-        m5_gpu::flash_router_pair_kernel<<<512, 256, 0, cuda_decode_stream()>>>(
-            (float *)out->ptr, (const float *)W, (const float *)x->ptr);
-        return m5_gpu::ok_launch("Mistral 5 Flash router pair");
+    if (weight_type == 0 && in_dim == 5632 && out_dim == 512 && n_tokens >= 2 && n_tokens <= 8) {
+        m5_gpu::flash_verify_rows(n_tokens, [&](auto n) {
+            m5_gpu::flash_router_rows_kernel<decltype(n)::value><<<512, 256, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, (const float *)W, (const float *)x->ptr);
+        });
+        return m5_gpu::ok_launch("Mistral 5 Flash router rows");
+    }
+    if (weight_type == 8 && n_tokens >= 2 && n_tokens <= 8 &&
+        !(in_dim & 127u) && !(out_dim & 3u) && !((uintptr_t)x->ptr & 15u) && ds4_rocm_is_gfx1151()) {
+        m5_gpu::flash_verify_rows(n_tokens, [&](auto n) {
+            constexpr unsigned T = decltype(n)::value;
+            constexpr unsigned O = T <= 3 ? 1 : 2;
+            constexpr unsigned U = T <= 3 || T == 8 ? 2 : T <= 5 ? 1 : 4;
+            m5_gpu::flash_panel_q8<T, O, U><<<(out_dim / O + 3) / 4, 128, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, W, (const float *)x->ptr, in_dim, out_dim, stride);
+        });
+        return m5_gpu::ok_launch("Mistral 5 Flash verifier Q8");
     }
 #endif
     const m5_gpu::LaunchDense fn{

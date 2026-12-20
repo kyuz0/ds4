@@ -3823,8 +3823,18 @@ int ds4_gpu_m5_project_q8_tensor(
         uint32_t count, uint32_t tokens, uint32_t cols);
 #endif
 #ifdef DS4_ROCM_BUILD
+int ds4_gpu_m5_flash_mass_tensor(ds4_gpu_tensor *arg, const ds4_gpu_tensor *scores);
+int ds4_gpu_m5_flash_pair_norm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *emb, const ds4_gpu_tensor *hidden,
+        const ds4_gpu_tensor *previous, uint32_t previous_rows,
+        const void *map, uint64_t size, uint64_t enorm, uint64_t hnorm,
+        uint32_t rows, uint32_t dim, float eps);
+int ds4_gpu_m5_flash_q2_group(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *h, ds4_gpu_tensor *part, ds4_gpu_tensor *groups,
+        const ds4_gpu_tensor *latent, const ds4_gpu_tensor *idx, const ds4_gpu_tensor *wt,
+        const void *map, uint64_t size, uint64_t up_off, uint64_t dn_off, uint32_t T, float clamp);
 int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-        const void *model_map, uint64_t model_size, uint64_t w_offset);
+        const void *model_map, uint64_t model_size, uint64_t w_offset, int wide_mtp);
 #endif
 
 int ds4_gpu_m5_dense_gemv_tensor(
