@@ -18,7 +18,7 @@ using qwen4_rocm::sum;
 using qwen4_rocm::block_sum;
 
 /* Each wave owns 16 vocabulary entries spaced 16384 apart. Keep the
- * best partial dot and finish its second half for the draft only. */
+ * best partial dot and finish the remaining columns for the draft only. */
 __global__ static void flash_draft_finish_kernel(float *scores, const char *w, const float *x) {
     const unsigned lane = threadIdx.x & 31;
     const unsigned group = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -36,7 +36,7 @@ __global__ static void flash_draft_finish_kernel(float *scores, const char *w, c
     const char *row = w + (uint64_t)id * 5984;
     float acc = 0.0f;
     #pragma unroll 2
-    for (unsigned i = 2816 + lane * 4; i < 5632; i += 128) {
+    for (unsigned i = 1408 + lane * 4; i < 5632; i += 128) {
         const char *b = row + (i / 32) * 34;
         const float scale = __half2float(*(const __half *)b);
         const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
@@ -607,6 +607,49 @@ __global__ void dsa_scores_prefill(float *scores, const float *qi, const float *
     }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+/* One wave per head, one lane per key. Stage contiguous key slices,
+ * then reuse all 128 components for both positions of an MTP pair. */
+template<unsigned T>
+__global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
+        const float *keys, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t top_k, uint32_t stride) {
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t end = pos0 + T;
+    const unsigned first = 32 * blockIdx.x;
+    if (end <= top_k || first >= end) return;
+    const unsigned lane = threadIdx.x % 32, h = threadIdx.x / 32;
+    __shared__ float key[32][129];
+    __shared__ float dots[T][8][32];
+#pragma unroll
+    for (unsigned r = h; r < 32; r += 8) {
+        float4 v = {};
+        if (first + r < end) v = ((const float4 *)keys)[(uint64_t)(first + r) * 32 + lane];
+        key[r][4*lane] = v.x; key[r][4*lane+1] = v.y;
+        key[r][4*lane+2] = v.z; key[r][4*lane+3] = v.w;
+    }
+    __syncthreads();
+    float p[T] = {};
+#pragma unroll 4
+    for (unsigned d = 0; d < 128; d++) {
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) p[t] += qi[(t*8+h)*128+d] * key[lane][d];
+    }
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) dots[t][h][lane] = p[t];
+    __syncthreads();
+    const unsigned j = first + lane;
+    if (h >= T || j > pos0 + h || pos0 + h < top_k) return;
+    float s = 0;
+#pragma unroll
+    for (unsigned i = 0; i < 8; i++) {
+        const float dotp = dots[h][i][lane];
+        if (dotp > 0.0f) s += wi[h*8+i] * dotp;
+    }
+    scores[(uint64_t)h * stride + j] = s;
+}
+#endif
+
 /* 11a. DSA indexer score pass (stride-looped for static CUDA Graph launch grid) */
 __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *wi,
         const float *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
@@ -1006,14 +1049,15 @@ __global__ void dense_gemv_kernel(float *out, const char *W, const float *x,
 /* MXFP4 is exact in BF16. Use three BF16 terms for its activation.
  * For Q2_K split both operands and keep the leading product and both
  * first-order corrections. The residual product is omitted in fast mode. */
-template<unsigned TYPE>
+// Share each decoded Q2_K weight tile across up to 32 routed tokens.
+template<unsigned TYPE, unsigned B = (TYPE == 10 ? 2 : 1)>
 __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
         const int *lists, const int *counts, const int *slots, const char *weights,
         unsigned T, unsigned top_k, unsigned cols, unsigned rows, uint64_t stride, bool up, float clamp) {
     using b16 = __bf16 __attribute__((ext_vector_type(16)));
     using qwen4_rocm::float8;
     const unsigned e = blockIdx.y, count = counts[e];
-    if (blockIdx.z * 16 >= count) return;
+    if (blockIdx.z * (16 * B) >= count) return;
     const int *list = lists + e * T;
     const unsigned slot = slots ? slots[list[0]] : e;
     const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -1021,23 +1065,31 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
     const char *base = weights + ((uint64_t)slot * rows + r0) * stride;
     constexpr int nw = TYPE == 10 ? 2 : 1;
     constexpr int nx = TYPE == 10 ? 2 : 3;
-    __shared__ __bf16 w[nw][64][40], a[nx][16][40];
-    for (unsigned first = blockIdx.z * 16; first < count; first += 16 * gridDim.z) {
-        const unsigned item = first + tid / 8;
-        const unsigned p = item < count ? list[item] : 0;
-        const unsigned src = (up ? p / top_k : p) * cols;
-        float8 acc[3] = {};
+    __shared__ __bf16 w[nw][64][40], a[nx][16 * B][40];
+    for (unsigned first = blockIdx.z * (16 * B); first < count; first += 16 * B * gridDim.z) {
+        unsigned src[B];
+#pragma unroll
+        for (unsigned b = 0; b < B; b++) {
+            const unsigned item = first + 16*b + tid / 8;
+            const unsigned p = item < count ? list[item] : 0;
+            src[b] = (up ? p / top_k : p) * cols;
+        }
+        float8 acc[B][3] = {};
         for (unsigned k = 0; k < cols; k += 32) {
             const unsigned col = (tid % 8) * 4;
-            const float4 v = *(const float4 *)(x + src + k + col);
 #pragma unroll
-            for (unsigned i = 0; i < 4; i++) {
-                float f = ((const float *)&v)[i];
+            for (unsigned b = 0; b < B; b++) {
+                if (first + 16*b >= count) break;
+                const float4 v = *(const float4 *)(x + src[b] + k + col);
 #pragma unroll
-                for (int j = 0; j < nx; j++) {
-                    const __bf16 part = (__bf16)f;
-                    a[j][tid / 8][col + i] = part;
-                    f -= (float)part;
+                for (unsigned i = 0; i < 4; i++) {
+                    float f = ((const float *)&v)[i];
+#pragma unroll
+                    for (int j = 0; j < nx; j++) {
+                        const __bf16 part = (__bf16)f;
+                        a[j][16*b + tid / 8][col + i] = part;
+                        f -= (float)part;
+                    }
                 }
             }
             if (TYPE == 39) {
@@ -1069,26 +1121,35 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
             }
             __syncthreads();
 #pragma unroll
-            for (unsigned i = 0; i < 32; i += 16) {
+            for (unsigned b = 0; b < B; b++) {
+                if (first + 16*b >= count) break;
 #pragma unroll
-                for (unsigned j = 0; j < 3; j++) {
-                    const unsigned wi = TYPE == 10 && j == 2 ? 1 : 0;
-                    const unsigned xi = wi ? 0 : j;
-                    b16 wr, xr;
-                    __builtin_memcpy(&wr, &w[wi][wave * 16 + lane % 16][i], sizeof(wr));
-                    __builtin_memcpy(&xr, &a[xi][lane % 16][i], sizeof(xr));
-                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[j]);
+                for (unsigned i = 0; i < 32; i += 16) {
+#pragma unroll
+                    for (unsigned j = 0; j < 3; j++) {
+                        const unsigned wi = TYPE == 10 && j == 2 ? 1 : 0;
+                        const unsigned xi = wi ? 0 : j;
+                        b16 wr, xr;
+                        __builtin_memcpy(&wr, &w[wi][wave * 16 + lane % 16][i], sizeof(wr));
+                        __builtin_memcpy(&xr, &a[xi][16*b + lane % 16][i], sizeof(xr));
+                        acc[b][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[b][j]);
+                    }
                 }
             }
             __syncthreads();
         }
 #pragma unroll
-        for (unsigned i = 0; i < 8; i++) {
-            const unsigned at = first + i*2 + lane/16;
-            if (at >= count) continue;
-            const float y = acc[0][i] + (acc[1][i] + acc[2][i]);
-            out[(uint64_t)list[at] * rows + r0 + wave*16 + lane%16] =
-                up ? clamp_sqreluf(y, clamp) : y;
+        for (unsigned b = 0; b < B; b++) {
+#pragma unroll
+            for (unsigned i = 0; i < 8; i++) {
+                // Combine both corrections before adding the leading product.
+#pragma clang fp reassociate(off)
+                const unsigned at = first + 16*b + i*2 + lane/16;
+                if (at >= count) continue;
+                const float y = acc[b][0][i] + (acc[b][1][i] + acc[b][2][i]);
+                out[(uint64_t)list[at] * rows + r0 + wave*16 + lane%16] =
+                    up ? clamp_sqreluf(y, clamp) : y;
+            }
         }
     }
 }
@@ -1707,6 +1768,13 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
                 (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
                 (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
         }
+#ifdef __HIP_PLATFORM_AMD__
+    } else if (n_tokens == 2 && idx_heads == 8 && idx_head_dim == 128 && ds4_rocm_is_gfx1151()) {
+        const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
+        m5_gpu::dsa_scores_pair<2><<<(span + 31u) / 32u, 256, 0, cuda_decode_stream()>>>(
+            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
+            (const float *)idx_k->ptr, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
+#endif
     } else {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
         const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
@@ -2064,7 +2132,7 @@ extern "C" int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     if (g_quality_mode || !ds4_rocm_is_gfx1151()) {
         qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, cuda_decode_stream()>>>(scores, w, input, 1, E, V, stride);
     } else {
-        qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, cuda_decode_stream()>>>(scores, w, input, 1, E/2, V, stride);
+        qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, cuda_decode_stream()>>>(scores, w, input, 1, E/4, V, stride);
         if (!m5_gpu::ok_launch("Mistral 5 draft screen")) return 0;
         m5_gpu::flash_draft_finish_kernel<<<V/64, 128, 0, cuda_decode_stream()>>>(scores, w, input);
     }
