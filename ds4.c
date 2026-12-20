@@ -67295,6 +67295,7 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         }
         token_vec_push(&new_checkpoint, (int)tok);
     }
+    s->m5_argmax_valid = false;
     s->checkpoint_valid = false;
     if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), remaining, err, errlen) != 0) {
         token_vec_free(&new_checkpoint);
@@ -73917,6 +73918,13 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
         rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
     case DS4_TENSOR_F32:
+#ifdef DS4_ROCM_BUILD
+        if (T == 2 && in_dim == 5632 && out_dim == 512) {
+            rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
+                                              w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
+            break;
+        }
+#endif
         rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
     case DS4_TENSOR_Q4_0:
@@ -75601,7 +75609,15 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
         if (ok) {
             ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->mtp_xn, g->mtp_x, m->map, m->size,
                           w->m5_mtp_shared_head_norm->abs_offset, 1, E, 0, DS4_RMS_EPS);
-            ok = ok && m5_graph_dense_mm(g->mtp_logits, m, w->output, g->mtp_xn, 1);
+#ifdef DS4_ROCM_BUILD
+            if (argmax_out && !logits_out && E == 5632 && V == 262144 && w->output->type == DS4_TENSOR_Q8_0) {
+                ok = ok && ds4_gpu_m5_flash_draft_tensor(g->mtp_logits, g->mtp_xn,
+                        m->map, m->size, w->output->abs_offset);
+            } else
+#endif
+            {
+                ok = ok && m5_graph_dense_mm(g->mtp_logits, m, w->output, g->mtp_xn, 1);
+            }
             if (ok && argmax_out) {
                 ok = ds4_gpu_argmax_tensor(g->argmax_id, g->mtp_logits, V) != 0;
             }
@@ -85484,6 +85500,13 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                     ds4_think_mode think_mode) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+#ifdef DS4_ROCM_BUILD
+    /* The verifier already reduced the committed row. Only rescan it when
+     * its maximum is a stop token that this request must suppress. */
+    if (s->m5_argmax_valid &&
+        !ds4_token_is_stop_for_think_mode(s->engine, s->m5_argmax_tok, think_mode))
+        return s->m5_argmax_tok;
+#endif
     int best = -1;
     float best_logit = DS4_NEG_INF;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -85587,6 +85610,7 @@ int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
 
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n) {
     if (!s || !logits || n != (int)DS4_N_VOCAB) return 1;
+    s->m5_argmax_valid = false;
     memcpy(s->logits, logits, (size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
     return 0;
 }
@@ -94306,7 +94330,11 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, bool ignor
         return 1;
     }
 
+#ifdef DS4_ROCM_BUILD
+    const bool gpu_greedy = use_gpu && temperature <= 0.0f;
+#else
     const bool gpu_greedy = !ignore_eos && use_gpu && temperature <= 0.0f;
+#endif
     float *verify_logits = gpu_greedy ? NULL : xmalloc(2u * (size_t)V * sizeof(float));
     int32_t verify_argmax[2] = { -1, -1 };
     const int pair[2] = { first_token, draft };
@@ -94343,7 +94371,20 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, bool ignor
         target_tok = sample_argmax(verify_logits, V);
     }
 
-    if (target_tok == draft && !(ignore_eos && ds4_token_is_stop(e, draft))) {
+    const bool accept = target_tok == draft && !(ignore_eos && ds4_token_is_stop(e, draft));
+#if defined(DS4_ROCM_BUILD) && defined(DS4_HAS_MISTRAL5_GPU)
+    /* Keep the selected logits available for stop filtering, logprobs and
+     * snapshots. The other row is discarded even when the draft is rejected. */
+    if (gpu_greedy && ignore_eos) {
+        const uint64_t bytes = (uint64_t)V * sizeof(float);
+        if (!ds4_gpu_tensor_read(s->m5_graph.logits, accept ? bytes : 0, s->logits, bytes)) {
+            s->checkpoint_valid = false;
+            if (errlen) snprintf(err, errlen, "Mistral 5 MTP logits read failed");
+            return -1;
+        }
+    }
+#endif
+    if (accept) {
         /* Accept both tokens: state is already cleanly at pos + 2!
          * When MTP has its own Attention KV cache, advance mtp_kv by 1 for the
          * accepted intermediate (draft, h_pos) pair so MTP stays causally synced. */

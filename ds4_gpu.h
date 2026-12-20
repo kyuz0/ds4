@@ -3822,6 +3822,11 @@ int ds4_gpu_m5_project_q8_tensor(
         const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
         uint32_t count, uint32_t tokens, uint32_t cols);
 #endif
+#ifdef DS4_ROCM_BUILD
+int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t w_offset);
+#endif
+
 int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
