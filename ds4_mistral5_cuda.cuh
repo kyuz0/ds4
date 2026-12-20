@@ -19,13 +19,15 @@ using qwen4_rocm::block_sum;
 
 /* Each wave owns 16 vocabulary entries spaced 16384 apart. Keep the
  * best partial dot and finish the remaining columns for the draft only. */
-__global__ static void flash_draft_finish_kernel(float *scores, const char *w, const float *x, unsigned cut) {
+template<unsigned G>
+__global__ static void flash_draft_finish_kernel(float *scores, const char *w, const float *x, unsigned cut, unsigned end) {
+    static_assert(G >= 2 && G <= 32 && (G & (G-1)) == 0);
     const unsigned lane = threadIdx.x & 31;
     const unsigned group = blockIdx.x * 4 + (threadIdx.x >> 5);
-    unsigned id = group + (lane & 15) * 16384;
+    unsigned id = group + (lane % G) * (262144 / G);
     float best = scores[id];
     #pragma unroll
-    for (int d = 8; d; d >>= 1) {
+    for (int d = G / 2; d; d >>= 1) {
         const float other = __shfl_xor(best, d, 32);
         const unsigned peer = __shfl_xor(id, d, 32);
         if (other > best || (other == best && peer < id)) {
@@ -36,7 +38,7 @@ __global__ static void flash_draft_finish_kernel(float *scores, const char *w, c
     const char *row = w + (uint64_t)id * 5984;
     float acc = 0.0f;
     #pragma unroll 2
-    for (unsigned i = cut + lane * 4; i < 5632; i += 128) {
+    for (unsigned i = cut + lane * 4; i < end; i += 128) {
         const char *b = row + (i / 32) * 34;
         const float scale = __half2float(*(const __half *)b);
         const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
@@ -48,8 +50,8 @@ __global__ static void flash_draft_finish_kernel(float *scores, const char *w, c
         acc += part * scale;
     }
     const float score = best + qwen4_rocm::sum(acc);
-    if (lane < 16) {
-        const unsigned dst = group + lane * 16384;
+    if (lane < G) {
+        const unsigned dst = group + lane * (262144 / G);
         scores[dst] = dst == id ? score : -3.402823466e+38f;
     }
 }
@@ -75,7 +77,7 @@ __global__ void flash_pair_norm_kernel(float *out, const float *tokens, const fl
     for (unsigned d = threadIdx.x; d < dim; d += blockDim.x) y[d] = x[d] * inv * w[d];
 }
 
-/* The first slot holds the selected draft ID. Return its probability
+/* The first slot holds the selected draft ID. Return its confidence
  * in the second slot so extending the draft needs no logits readback. */
 __global__ static void flash_draft_mass_kernel(int32_t *result, const float *scores) {
     const unsigned tid = threadIdx.x;
@@ -84,7 +86,8 @@ __global__ static void flash_draft_mass_kernel(int32_t *result, const float *sco
     #pragma unroll 4
     for (unsigned i = tid; i < 262144; i += 512) {
         const float d = scores[i] - best;
-        if (d >= -16.f) v += expf(d);
+        // Calibrate the proposal only. The target keeps its full scores.
+        if (d >= -16.f) v += expf(1.5f * d);
     }
     __shared__ float partial[16];
     float mass = qwen4_rocm::sum(v);
@@ -96,15 +99,179 @@ __global__ static void flash_draft_mass_kernel(int32_t *result, const float *sco
     }
 }
 
+// The max operation is independent of order for finite row magnitudes.
+__device__ __forceinline__ int flash_scale_exponent(float mx) {
+    __shared__ float partial[8];
+    const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    #pragma unroll
+    for (unsigned d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor(mx, d, 32));
+    if (lane == 0) partial[wave] = mx;
+    __syncthreads();
+    mx = partial[lane % 8];
+    #pragma unroll
+    for (unsigned d = 4; d; d >>= 1) mx = fmaxf(mx, __shfl_xor(mx, d, 32));
+    return mx > 0 ? max(-120, min(120, (int)((__float_as_uint(mx) >> 23) & 255) - 127)) : 0;
+}
+
+template<unsigned N>
+__global__ __launch_bounds__(256) void flash_pack_half(float *scale, __half *out, const float *x, unsigned K) {
+    const unsigned row = blockIdx.x, tid = threadIdx.x;
+    const uint64_t start = (uint64_t)row*K;
+    float4 v[N];
+    float mx = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < N; i++) {
+        const unsigned k = 4 * (tid + 256*i);
+        if (k < K) {
+            v[i] = *(const float4 *)(x + start + k);
+            mx = fmaxf(mx, fmaxf(fabsf(v[i].x), fabsf(v[i].y)));
+            mx = fmaxf(mx, fmaxf(fabsf(v[i].z), fabsf(v[i].w)));
+        }
+    }
+    const int e = flash_scale_exponent(mx);
+    const float inv = __uint_as_float((unsigned)(127 - e) << 23);
+    if (!tid) scale[row] = __uint_as_float((unsigned)(127 + e) << 23);
+    #pragma unroll
+    for (unsigned i = 0; i < N; i++) {
+        const unsigned k = 4 * (tid + 256*i);
+        if (k < K) {
+            __half a[4];
+            #pragma unroll
+            for (unsigned j = 0; j < 4; j++) a[j] = __float2half_rn(((float*)&v[i])[j] * inv);
+            __builtin_memcpy(out + start + k, a, 8);
+        }
+    }
+}
+
+template<unsigned N>
+__global__ __launch_bounds__(256) void flash_pack_scale(float *scale, const char *w, unsigned K) {
+    const unsigned row = blockIdx.x, tid = threadIdx.x;
+    const char *r = w + (uint64_t)row * (K / 32 * 34);
+    float mx = 0;
+    for (unsigned i = tid*N; i < K; i += 256*N) {
+        const char *b = r + (i / 32) * 34;
+        int8_t q[N];
+        __builtin_memcpy(q, b + 2 + i % 32, N);
+        int v = 0;
+        #pragma unroll
+        for (unsigned j = 0; j < N; j++) v = max(v, abs((int)q[j]));
+        const float d = __half2float(*(const __half *)b);
+        mx = fmaxf(mx, fabsf(d * (float)v));
+    }
+    const int e = flash_scale_exponent(mx);
+    if (!tid) scale[row] = __uint_as_float((unsigned)(127 + e) << 23);
+}
+
+/* Flash prefill. The selected dimensions are divisible by MT and KT.
+ * Use a fixed-length block access even when the last token panel is short. */
+template<unsigned GROUP>
+__global__ __launch_bounds__(512)
+void flash_dense_q8(float *__restrict__ out, const unsigned char *__restrict__ w,
+        const __half *__restrict__ x, const float *__restrict__ xs, const float *__restrict__ ws,
+        unsigned T, unsigned K, unsigned M) {
+    using qwen4_rocm::float8;
+    using qwen4_rocm::half16;
+    constexpr unsigned WAVES = 16, NT = 96, KT = 128, MT = 256, NF = 6, PAD = 8;
+    unsigned bx = blockIdx.x, by = blockIdx.y;
+    if constexpr (GROUP > 1) {
+        const unsigned y = by / GROUP * GROUP;
+        const unsigned nt = min(GROUP, (unsigned)gridDim.y - y);
+        const unsigned serial = bx + (by - y) * gridDim.x;
+        bx = serial / nt;
+        by = serial % nt + y;
+    }
+    const unsigned tid = threadIdx.x, lane = tid % 32, idx = tid % 16, wave = tid / 32;
+    const unsigned row0 = bx * MT + wave * 16, token0 = by * NT;
+    const unsigned char *wr = w + (uint64_t)(row0 + idx) * (K / 32 * 34);
+    const float inv = 1.0f / ws[row0 + idx];
+    __shared__ _Float16 tile[NT][KT + PAD];
+    float8 partial[NF];
+
+    // Accumulate each segment exactly as in a separate launch. Only the
+    // running FP32 sum stays in registers instead of passing through out.
+    const unsigned stride = K > 4096 ? 1024 : K;
+    #pragma unroll 1
+    for (unsigned offset = 0; offset < K; offset += stride) {
+        const unsigned stop = min(K, offset + stride);
+        float8 acc[NF] = {};
+        for (unsigned k = offset; k < stop; k += KT) {
+            #pragma unroll
+            for (unsigned j = tid * 8; j < NT * KT; j += WAVES * 256) {
+                const unsigned t = j / KT, c = j % KT;
+                if (token0 + t < T) {
+                    __builtin_memcpy(&tile[t][c], x + (uint64_t)(token0 + t) * K + k + c, 16);
+                } else {
+                    __builtin_memset(&tile[t][c], 0, 16);
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (unsigned step = 0; step < KT; step += 32) {
+                const unsigned char *b = wr + ((k + step) / 32) * 34;
+                const float scale = qwen4_rocm::qwen_f16_to_f32(*(const uint16_t *)b) * inv;
+                half16 pair[2];
+                // Convert four unsigned bytes at once. The FP32 FMA subtracts
+                // the exact offset introduced by flipping each sign bit.
+                #pragma unroll
+                for (unsigned j = 0; j < 8; j++) {
+                    uint32_t u;
+                    __builtin_memcpy(&u, b + 2 + 4*j, 4);
+                    u ^= 0x80808080u;
+                    #pragma unroll
+                    for (unsigned i = 0; i < 4; i++) {
+                        const float v = (u >> (8*i)) & 255;
+                        pair[j / 4][4*(j % 4) + i] = (_Float16)__builtin_fmaf(v, scale, -128.f * scale);
+                    }
+                }
+                #pragma unroll
+                for (unsigned f = 0; f < NF; f++) {
+                    const _Float16 *p = &tile[f * 16 + idx][step];
+                    half16 a, b1;
+                    __builtin_memcpy(&a, p, sizeof(a));
+                    __builtin_memcpy(&b1, p + 16, sizeof(b1));
+                    acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pair[0], a, acc[f]);
+                    acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pair[1], b1, acc[f]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (unsigned f = 0; f < NF; f++) {
+            const unsigned t = token0 + f * 16 + idx;
+            if (t >= T) continue;
+            #pragma unroll
+            for (unsigned j = 0; j < 8; j++) {
+                const unsigned row = row0 + 2*j + lane / 16;
+                const float v = acc[f][j] * xs[t] * ws[row];
+                if (offset) {
+                    #pragma clang fp reassociate(off)
+                    partial[f][j] = partial[f][j] + v;
+                } else {
+                    partial[f][j] = v;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned f = 0; f < NF; f++) {
+        const unsigned t = token0 + f * 16 + idx;
+        if (t >= T) continue;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) {
+            const unsigned row = row0 + 2*j + lane / 16;
+            const uint64_t dst = (uint64_t)t * M + row;
+            out[dst] = partial[f][j];
+        }
+    }
+}
+
 /* A wave reads each packed weight for T query rows and reuses their
  * activation vectors across O output rows. Keep the one-token dot and
  * scale FMAs separate even when the compiler enables reassociation. */
 template<unsigned T, unsigned O, int UNROLL>
-__global__ __launch_bounds__(128) void flash_panel_q8(float *out, const char *__restrict__ w,
-        const float *__restrict__ x, unsigned K, unsigned M, uint64_t stride) {
-    const unsigned row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * O;
+__device__ __forceinline__ void flash_panel_dot(float *out, const char *__restrict__ w,
+        const float *__restrict__ x, unsigned K, unsigned M, uint64_t stride, unsigned row) {
     const unsigned lane = threadIdx.x & 31;
-    if (row >= M) return;
     float acc[O][T] = {};
     #pragma unroll UNROLL
     for (unsigned i = lane * 4; i < K; i += 128) {
@@ -139,6 +306,48 @@ __global__ __launch_bounds__(128) void flash_panel_q8(float *out, const char *__
     }
 }
 
+template<unsigned T, unsigned O, int UNROLL>
+__global__ __launch_bounds__(128) void flash_panel_q8(float *out, const char *__restrict__ w,
+        const float *__restrict__ x, unsigned K, unsigned M, uint64_t stride) {
+    const unsigned row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * O;
+    if (row >= M) return;
+    if constexpr (T == 1) {
+        out += (uint64_t)blockIdx.y * M;
+        x += (uint64_t)blockIdx.y * K;
+    }
+    flash_panel_dot<T, O, UNROLL>(out, w, x, K, M, stride, row);
+}
+
+struct flash_mixer_q8_view {
+    float *out[6];
+    const char *weights[6];
+};
+
+// Every boundary is a multiple of eight outputs, so a workgroup never
+// straddles two matrices even with two rows per wave.
+template<unsigned T, unsigned O, int UNROLL, bool GDP>
+__global__ __launch_bounds__(128)
+void flash_mixer_q8(flash_mixer_q8_view v, const float *__restrict__ x) {
+    constexpr unsigned K = 5632, stride = K / 32 * 34;
+    unsigned row = (blockIdx.x * 4 + threadIdx.x / 32) * O;
+    unsigned M;
+    float *out;
+    const char *w;
+    if constexpr (GDP) {
+        if      (row < 5120)  { out = v.out[0]; w = v.weights[0]; M = 5120; }
+        else if (row < 20480) { out = v.out[1]; w = v.weights[1]; M = 15360; row -= 5120; }
+        else if (row < 28160) { out = v.out[2]; w = v.weights[2]; M = 7680;  row -= 20480; }
+        else if (row < 28200) { out = v.out[3]; w = v.weights[3]; M = 40;    row -= 28160; }
+        else if (row < 28320) { out = v.out[4]; w = v.weights[4]; M = 120;   row -= 28200; }
+        else                  { out = v.out[5]; w = v.weights[5]; M = 2560;  row -= 28320; }
+    } else {
+        if      (row < 8192) { out = v.out[0]; w = v.weights[0]; M = 8192; }
+        else if (row < 8448) { out = v.out[1]; w = v.weights[1]; M = 256; row -= 8192; }
+        else                 { out = v.out[2]; w = v.weights[2]; M = 256; row -= 8448; }
+    }
+    flash_panel_dot<T, O, UNROLL>(out, w, x, K, M, stride, row);
+}
+
 template<class F>
 static void flash_verify_rows(unsigned rows, F launch) {
     switch (rows) {
@@ -149,6 +358,66 @@ static void flash_verify_rows(unsigned rows, F launch) {
     case 6: launch(std::integral_constant<unsigned, 6>{}); break;
     case 7: launch(std::integral_constant<unsigned, 7>{}); break;
     case 8: launch(std::integral_constant<unsigned, 8>{}); break;
+    }
+}
+
+/* Flash router, 512 experts by 5632 channels. Match the FP32 library's
+ * circular dot order within each group of 32 experts. A thread computes
+ * four experts by eight tokens, alternating between two K tiles. */
+__global__ __launch_bounds__(128)
+void flash_router_prefill(float *__restrict__ out, const float *__restrict__ w,
+                          const float *__restrict__ x, unsigned T) {
+#pragma clang fp reassociate(off)
+    constexpr unsigned K = 5632;
+    const unsigned tid = threadIdx.x;
+    const unsigned first = blockIdx.y * 128;
+    const unsigned expert = blockIdx.x * 32;
+    const unsigned row = tid / 4, k = (tid % 4) * 4;
+    const unsigned r0 = (tid % 8) * 4, t0 = (tid / 8) * 8;
+    __shared__ float weights[2][16][36], inputs[2][16][132];
+    float acc[8][4] = {};
+#pragma unroll 1
+    for (unsigned step = 0; step < K; step += 16) {
+        const unsigned start = step + expert * 2;
+        const unsigned base = (start < K ? start : start - K) + k;
+        const unsigned p = step / 16 % 2;
+        const float4 a = *(const float4 *)(w + (expert + row) * K + base);
+        float4 b[4];
+#pragma unroll
+        for (unsigned j = 0; j < 4; j++) {
+            const unsigned t = first + row + j * 32;
+            b[j] = t < T ? *(const float4 *)(x + t * K + base) : make_float4(0, 0, 0, 0);
+        }
+        weights[p][k][row] = a.x;
+        weights[p][k + 1][row] = a.y;
+        weights[p][k + 2][row] = a.z;
+        weights[p][k + 3][row] = a.w;
+#pragma unroll
+        for (unsigned j = 0; j < 4; j++) {
+            const unsigned t = row + j * 32;
+            inputs[p][k][t] = b[j].x;
+            inputs[p][k + 1][t] = b[j].y;
+            inputs[p][k + 2][t] = b[j].z;
+            inputs[p][k + 3][t] = b[j].w;
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned i = 0; i < 16; i++) {
+            float av[4], bv[8];
+            __builtin_memcpy(av, &weights[p][i][r0], sizeof(av));
+            __builtin_memcpy(bv, &inputs[p][i][t0], sizeof(bv));
+#pragma unroll
+            for (unsigned t = 0; t < 8; t++) {
+#pragma unroll
+                for (unsigned r = 0; r < 4; r++)
+                    acc[t][r] = __builtin_fmaf(av[r], bv[t], acc[t][r]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 8; i++) {
+        const unsigned t = first + t0 + i;
+        if (t < T) __builtin_memcpy(out + t * 512 + expert + r0, acc[i], sizeof(acc[i]));
     }
 }
 
@@ -824,6 +1093,29 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
                 }
             }
             __syncthreads();
+#if defined(__gfx1151__)
+            if (top_k == 2048u) {
+                // Inclusive count of bins with this or a larger digit.
+                const unsigned lane = tid % 32, wave = tid / 32;
+                const unsigned count = hist[tid], need = sh_need;
+                unsigned total = count;
+#pragma unroll
+                for (unsigned s = 1; s < 32; s *= 2) {
+                    unsigned more = __shfl_down(total, s, 32);
+                    total += lane + s < 32 ? more : 0;
+                }
+                __shared__ unsigned partial[8];
+                if (!lane) partial[wave] = total;
+                __syncthreads();
+#pragma unroll
+                for (unsigned w = 1; w < 8; w++) total += wave < w ? partial[w] : 0;
+                const unsigned above = total - count;
+                if (above < need && total >= need) {
+                    sh_prefix = prefix | (tid << shift);
+                    sh_need = need - above;
+                }
+            } else
+#endif
             if (tid == 0) {
                 uint32_t need = sh_need;
                 for (int b = 255; b >= 0; b--) {
@@ -1252,6 +1544,217 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
         }
     }
 }
+
+/* One packed word holds four adjacent columns for four superposed
+ * 32-column groups. A half-wave fragment has just four possible values. */
+__device__ __forceinline__ void flash_q2_unpack(__bf16 *hi, __bf16 *lo, uint4 q,
+        uint32_t s, uint32_t scale, unsigned shift) {
+    const float sc = __half2float(__ushort_as_half(scale & 65535u)) * (s & 15u);
+    const float mn = __half2float(__ushort_as_half(scale >> 16u)) * ((s >> 4u) & 15u);
+    __bf16 a[4], b[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4; i++) {
+        const float f = sc * (float)i - mn;
+        a[i] = (__bf16)f;
+        b[i] = (__bf16)(f - (float)a[i]);
+    }
+    unsigned h01, h23, l01, l23;
+    __builtin_memcpy(&h01, a, 4);
+    __builtin_memcpy(&h23, a + 2, 4);
+    __builtin_memcpy(&l01, b, 4);
+    __builtin_memcpy(&l23, b + 2, 4);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; j++) {
+        const unsigned bits = ((((unsigned *)&q)[j] >> shift) & 0x03030303u) * 2u;
+        #pragma unroll
+        for (unsigned i = 0; i < 2; i++) {
+            const unsigned sel = __builtin_amdgcn_perm(0u, bits, i ? 0x03030202u : 0x01010000u) | 0x01000100u;
+            const unsigned h = __builtin_amdgcn_perm(h23, h01, sel);
+            const unsigned l = __builtin_amdgcn_perm(l23, l01, sel);
+            __builtin_memcpy(hi + 4*j + 2*i, &h, 4);
+            __builtin_memcpy(lo + 4*j + 2*i, &l, 4);
+        }
+    }
+}
+
+/* Four consecutive values occupy the original sixteen bytes. Each
+ * eight-byte half is either the leading term or its rounded residual. */
+__device__ __forceinline__ uint4 flash_split4(float4 x) {
+    __bf16 bits[8];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; j++) {
+        const float f = ((float *)&x)[j];
+        bits[j] = (__bf16)f;
+        bits[j + 4] = (__bf16)(f - (float)bits[j]);
+    }
+    uint4 q;
+    __builtin_memcpy(&q, bits, sizeof(q));
+    return q;
+}
+__global__ static void flash_split_tokens(uint4 *out, const float4 *x, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) out[i] = flash_split4(x[i]);
+}
+
+/* Every expert contributes ceil(n/cols) tiles. 512 + floor(10*T/cols)
+ * is an upper bound. Prefixes are ordered, so adjacent jobs tend to
+ * read the same weights even when an expert has a very long route list. */
+template<unsigned B>
+__global__ __launch_bounds__(512) void flash_prefill_jobs(unsigned *work, const int *counts) {
+    const unsigned e = threadIdx.x, wave = e/32, lane = e%32;
+    constexpr unsigned cols = 16*B;
+    const unsigned n = ((unsigned)counts[e] + cols-1)/cols;
+    // Sum both counts in one scan. With T <= 6144 and ten routes
+    // there are at most 61440 items and 1472 jobs. Each job packs
+    // the expert, 64-row panel index and first hidden row in 9/7/16 bits.
+    static_assert(B==4);
+    unsigned total = n + ((unsigned)counts[e] << 16);
+    #pragma unroll
+    for (unsigned j = 1; j < 32; j *= 2) {
+        const unsigned prev = __shfl_up(total, j, 32);
+        if (lane >= j) total += prev;
+    }
+    __shared__ unsigned base[16];
+    if (lane == 31) base[wave] = total;
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < 15; i++) if (i < wave) total += base[i];
+    const unsigned first = (total >> 16) - (unsigned)counts[e];
+    const unsigned jobs = total & 65535u;
+    if (e == 511) work[0] = jobs;
+    for (unsigned j = 0; j < n; j++)
+        work[1+jobs-n+j] = e | (j << 9) | ((first + j*cols) << 16);
+}
+
+template<bool up>
+__global__ __launch_bounds__(256) void flash_prefill_q2(float *out, const float *x,
+        const int *lists, const int *counts, const unsigned *work, const char *weights, unsigned T, float clamp) {
+    constexpr unsigned B = 4, top_k = 10, cols = up ? 1536 : 7168, rows = up ? 7168 : 1536;
+    constexpr uint64_t stride = cols / 256 * 84;
+    using b16 = __bf16 __attribute__((ext_vector_type(16)));
+    using qwen4_rocm::float8;
+    const unsigned index = blockIdx.y;
+    if (index >= work[0]) return;
+    const unsigned task = work[index + 1];
+    const unsigned e = task & 511u, first = ((task >> 9) & 127u) * 64, count = counts[e];
+    // The hidden rows of one job are adjacent within each 128-channel
+    // block. Only the final projection scatters back to route order.
+    const unsigned offset = task >> 16;
+    const unsigned nr = count-first < 64 ? count-first : 64;
+    constexpr unsigned S = 128;
+    const int *list = lists + e * T;
+    const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+    const unsigned r0 = blockIdx.x * 128;
+    const char *base = weights + ((uint64_t)e * rows + r0) * stride;
+    // Alternate buffers so staging the next 32 columns can overlap
+    // the previous tile's WMMA. Each buffer is reused after a barrier.
+    __shared__ __bf16 tiles[2][2][16 * B][40];
+    {
+        constexpr unsigned groups=(B+1)/2;
+        unsigned src[groups];
+        const unsigned part = tid / 128;
+        const unsigned slot = (tid % 128) / 8;
+#pragma unroll
+        for (unsigned j = 0; j < groups; j++) {
+            const unsigned item=first+16*(2*j+part)+slot;
+            if constexpr (up) src[j] = item < count ? ((unsigned)list[item] / top_k) * cols : 0;
+            else src[j] = offset * cols + (item < count ? (item-first) * S : 0);
+        }
+        float8 acc[B][3] = {};
+        for (unsigned chunk = 0; chunk < cols; chunk += 128) {
+            const unsigned r = wave * 16 + lane % 16;
+            __bf16 local[2][16];
+            b16 fragment[2][2];
+            const unsigned c = (lane / 16) * 16;
+            const unsigned char *blk = (const unsigned char *)base + r * stride + (chunk / 256) * 84;
+            uint4 bits;
+            __builtin_memcpy(&bits, blk + 16 + chunk % 256 / 128 * 32 + c, sizeof(bits));
+            const unsigned scales = *(const unsigned *)(blk + 80);
+            // Four successive 32-column strips share bytes of codes
+            // and use successive scale pairs in the same eight bytes.
+            uint2 table;
+            __builtin_memcpy(&table, blk + (chunk % 256) / 16, sizeof(table));
+#pragma unroll 4
+            for (unsigned step = 0; step < 128; step += 32) {
+                const unsigned k = chunk + step;
+                auto &a = tiles[(step / 32) % 2];
+                const unsigned col = (tid % 8) * 4;
+#pragma unroll
+                for (unsigned j=0; j<groups; j++) {
+                    const unsigned panel=2*j+part;
+                    if (panel>=B || first+16*panel>=count) break;
+                    const unsigned column = up ? k : (k / S) * (nr*S) + k % S;
+                    const uint4 pair = *(const uint4 *)(x + src[j] + column + col);
+                    __builtin_memcpy(&a[0][16*panel+slot][col], &pair, 8);
+                    __builtin_memcpy(&a[1][16*panel+slot][col], (const char *)&pair+8, 8);
+                }
+                const unsigned code = ((step < 64 ? table.x : table.y) >>
+                        (step / 32 % 2 * 16 + c / 16 * 8)) & 255u;
+                flash_q2_unpack(local[0], local[1], bits, code, scales, (k / 32 % 4) * 2);
+#pragma unroll
+                for (unsigned p=0; p<2; p++) {
+#pragma unroll
+                    for (unsigned col=0;col<16;col+=2) {
+                        unsigned v;
+                        __builtin_memcpy(&v,local[p]+col,4);
+#if defined(__gfx1151__)
+                        const unsigned other = __builtin_amdgcn_permlanex16(
+                                v, v, 0x76543210, 0xfedcba98, true, false);
+#else
+                        const unsigned other = __shfl_xor(v, 16, 32);
+#endif
+                        unsigned left=lane<16?v:other,right=lane<16?other:v;
+                        __builtin_memcpy((char*)&fragment[p][0]+col*2,&left,4);
+                        __builtin_memcpy((char*)&fragment[p][1]+col*2,&right,4);
+                    }
+                }
+                __syncthreads();
+#pragma unroll
+                for (unsigned b = 0; b < B; b++) {
+                    if (first + 16*b >= count) break;
+#pragma unroll
+                    for (unsigned i = 0; i < 32; i += 16) {
+#pragma unroll
+                        for (unsigned j = 0; j < 3; j++) {
+                            const unsigned wi = j == 2 ? 1 : 0;
+                            const unsigned xi = wi ? 0 : j;
+                            b16 wr, xr;
+                            wr=fragment[wi][i/16];
+                            __builtin_memcpy(&xr, &a[xi][16*b + lane % 16][i], sizeof(xr));
+                            acc[b][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[b][j]);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned b = 0; b < B; b++) {
+#pragma unroll
+            for (unsigned i = 0; i < 8; i++) {
+                // Combine both corrections before adding the leading product.
+#pragma clang fp reassociate(off)
+                const unsigned at = first + 16*b + i*2 + lane/16;
+                if (at >= count) continue;
+                const float y = acc[b][0][i] + (acc[b][1][i] + acc[b][2][i]);
+                const unsigned channel = r0 + wave*16 + lane%16;
+                const unsigned address = up
+                    ? offset*rows + (channel / S) * (nr*S) + (at-first)*S + channel % S
+                    : (unsigned)list[at]*rows + channel;
+                if constexpr (up) {
+                    const float f = clamp_sqreluf(y, clamp);
+                    __bf16 pair[2];
+                    pair[0] = (__bf16)f;
+                    pair[1] = (__bf16)(f - (float)pair[0]);
+                    __bf16 *p = (__bf16 *)out + (address / 4) * 8 + address % 4;
+                    p[0] = pair[0];
+                    p[4] = pair[1];
+                } else {
+                    out[address] = y;
+                }
+            }
+        }
+    }
+}
 #endif
 
 /* Read a weight row once for several tokens routed to the same expert.
@@ -1385,6 +1888,12 @@ __device__ __forceinline__ float expert_dot(const char *row, const float *x, uns
 }
 
 #ifdef __HIP_PLATFORM_AMD__
+__global__ static void flash_transpose(float *out, const float *in) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned i = (blockIdx.x * 4 + threadIdx.x / 32) * 128;
+    ((float4 *)(out + i))[lane] = make_float4(in[i + lane], in[i + lane + 32], in[i + lane + 64], in[i + lane + 96]);
+}
+
 /* Each byte is a route position plus one. The first, fifth, ... use of
  * an expert owns the next group, even if its rank changes between rows.
  * At most 8 tokens * 10 routes fit in the shared list. */
@@ -1427,30 +1936,51 @@ __device__ __forceinline__ void flash_q2_group_dot(float *dst, const float *src,
     }
     #pragma unroll 2
     for (unsigned i = 0; i < K; i += 256) {
+        // Four successive elements for each lane were written contiguously.
         #pragma unroll
-        for (unsigned j = 0; j < 8; j++) {
-            const unsigned col = i + 32 * j + lane;
-            const float val = qwen4_rocm::value<10>(weights, col);
+        for (unsigned panel = 0; panel < 256; panel += 128) {
+            float4 v[B];
             #pragma unroll
-            for (int r = 0; r < B; r++) acc[r] = __builtin_fmaf(val, x[r][col], acc[r]);
+            for (int r = 0; r < B; r++) v[r] = ((const float4 *)(x[r] + i + panel))[lane];
+            // Each half-wave uses either even or odd entries in
+            // the table. Fetch all four in the same two words.
+            const auto *b = (const unsigned char *)weights + i / 256 * 84;
+            const unsigned code = b[16 + panel / 4 + lane];
+            const unsigned bit = *(const unsigned *)(b + 80);
+            const float d = __half2float(__ushort_as_half(bit & 65535u));
+            const float m = __half2float(__ushort_as_half(bit >> 16));
+            const unsigned *meta = (const unsigned *)(b + panel / 16);
+            const unsigned packed = __builtin_amdgcn_perm(meta[1], meta[0], lane < 16 ? 0x06040200u : 0x07050301u);
+            const unsigned mins = (packed >> 4) & 0x0f0f0f0fu;
+            const unsigned vals = packed & 0x0f0f0f0fu;
+            #pragma unroll
+            for (unsigned j = 0; j < 4; j++) {
+                const unsigned q = (code >> (2*j)) & 3u;
+                const unsigned s = (vals >> (8*j)) & 255u;
+                const unsigned minimum = (mins >> (8*j)) & 255u;
+                const float val = d * s * q - m * minimum;
+                #pragma unroll
+                for (int r = 0; r < B; r++) acc[r] = __builtin_fmaf(val, ((const float *)&v[r])[j], acc[r]);
+            }
         }
     }
     #pragma unroll
     for (int r = 0; r < B; r++) {
         const float v = qwen4_rocm::sum(acc[r]);
-        if (!lane) dst[tk[r] * N + row] = UP ? clamp_sqreluf(v, clamp) : v;
+        const unsigned column = UP ? (row / 128) * 128 + row % 32 * 4 + row / 32 % 4 : row;
+        if (!lane) dst[tk[r] * N + column] = UP ? clamp_sqreluf(v, clamp) : v;
     }
 }
 
 template<bool UP>
-__global__ __launch_bounds__(128) void flash_grouped_q2(float *dst, const float *src,
+__global__ __launch_bounds__(64) void flash_grouped_q2(float *dst, const float *src,
         const uint32_t *groups, const int *ids, const char *w, float clamp) {
     const unsigned p = blockIdx.y;
     const uint32_t word = groups[p];
     if (!word) return;
     constexpr unsigned K = UP ? 1536 : 7168;
     constexpr unsigned N = UP ? 7168 : 1536;
-    const unsigned row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const unsigned row = blockIdx.x * 2 + (threadIdx.x >> 5);
     const char *weights = w + ((uint64_t)ids[p] * N + row) * (K / 256 * 84);
     if (word < (1u << 8))       flash_q2_group_dot<UP, 1>(dst, src, weights, row, word, clamp);
     else if (word < (1u << 16)) flash_q2_group_dot<UP, 2>(dst, src, weights, row, word, clamp);
@@ -1921,7 +2451,7 @@ extern "C" int ds4_gpu_m5_kv_store_tensor(
     return m5_gpu::ok_launch("Mistral 5 kv_store");
 }
 
-extern "C" int ds4_gpu_m5_dsa_select_tensor(
+static int m5_dsa_select(bool panel,
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
         uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k) {
@@ -1936,7 +2466,7 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
     if (!m5_gpu::g_m5_d_pos0 && max_seq <= top_k) return 1;
     if (!m5_gpu::g_m5_d_pos0 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)
 #ifdef __HIP_PLATFORM_AMD__
-        && !(n_tokens == 8 && idx_heads == 8 && ds4_rocm_is_gfx1151())
+        && !(panel && n_tokens == 8 && idx_heads == 8 && ds4_rocm_is_gfx1151())
 #endif
         ) {
         const uint32_t cols = (max_seq + 31u) / 32u;
@@ -1959,14 +2489,16 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
                 (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
         }
 #ifdef __HIP_PLATFORM_AMD__
-    } else if (n_tokens >= 2 && n_tokens <= 8 && idx_heads == 8 && idx_head_dim == 128 && ds4_rocm_is_gfx1151()) {
+    } else if (n_tokens <= 8 && idx_heads == 8 && idx_head_dim == 128 &&
+               (panel || (n_tokens == 1 && !m5_gpu::g_m5_d_pos0 && top_k == 2048u)) && ds4_rocm_is_gfx1151()) {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
         auto launch = [&](auto n) {
             m5_gpu::dsa_scores_pair<decltype(n)::value><<<(span + 31u) / 32u, 256, 0, cuda_decode_stream()>>>(
                 (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
                 (const float *)idx_k->ptr, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
         };
-        m5_gpu::flash_verify_rows(n_tokens, launch);
+        if (n_tokens == 1) launch(std::integral_constant<unsigned, 1>{});
+        else m5_gpu::flash_verify_rows(n_tokens, launch);
 #endif
     } else {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
@@ -1981,6 +2513,22 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         (int32_t *)sel->ptr, (float *)scores->ptr, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
     return m5_gpu::ok_launch("Mistral 5 dsa_topk");
 }
+
+extern "C" int ds4_gpu_m5_dsa_select_tensor(
+        ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k) {
+    return m5_dsa_select(false, sel, scores, qi, wi, idx_k, n_tokens, pos0, idx_heads, idx_head_dim, top_k);
+}
+
+#ifdef __HIP_PLATFORM_AMD__
+extern "C" int ds4_gpu_m5_flash_select_panel(
+        ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k) {
+    return m5_dsa_select(true, sel, scores, qi, wi, idx_k, n_tokens, pos0, idx_heads, idx_head_dim, top_k);
+}
+#endif
 
 extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
@@ -2157,6 +2705,48 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
 }
 
 #ifdef __HIP_PLATFORM_AMD__
+extern "C" int ds4_gpu_m5_flash_try_prefill_pair(
+        ds4_gpu_tensor *part, ds4_gpu_tensor *hidden, const ds4_gpu_tensor *latent,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const void *map, uint64_t size, uint64_t up_off, uint64_t dn_off, uint32_t T, float clamp) {
+    constexpr unsigned K = 1536, F = 7168, NE = 512, routes = 10;
+    if (T < 820 || T > 6144 || g_quality_mode || !ds4_rocm_is_gfx1151()) return 0;
+    const uint64_t pairs = (uint64_t)T * routes;
+    if (!m5_gpu::has_bytes(part, pairs * K * sizeof(float)) ||
+        !m5_gpu::has_bytes(hidden, pairs * F * sizeof(float)) ||
+        !m5_gpu::has_bytes(latent, (uint64_t)T * K * sizeof(float)) ||
+        !m5_gpu::has_bytes(lists, (uint64_t)T * NE * sizeof(int)) ||
+        !m5_gpu::has_bytes(counts, NE * sizeof(int))) return -1;
+    constexpr uint64_t bytes = (uint64_t)NE * K * F / 256 * 84;
+    const char *up = m5_gpu::weight_ptr(map, size, up_off, bytes);
+    const char *down = m5_gpu::weight_ptr(map, size, dn_off, bytes);
+    if (!up || !down) return -1;
+    if (((uintptr_t)latent->ptr | (uintptr_t)hidden->ptr) & 15u) return 0;
+    if (((uintptr_t)up | (uintptr_t)down) & 3u) return 0;
+
+    // Split the latent once for all experts. The up projection also
+    // stores both terms directly where the down projection reads them.
+    auto stream = cuda_decode_stream();
+    const int *list = (const int *)lists->ptr, *count = (const int *)counts->ptr;
+    const unsigned n = T * (K / 4);
+    constexpr unsigned B = 4;
+    const unsigned panels = NE + (T * routes) / (16 * B);
+    auto *packed = (uint4 *)cuda_tmp_alloc(n * sizeof(uint4) + (panels + 1) * sizeof(unsigned), "Flash prefill scratch");
+    if (!packed) return -1;
+    auto *work = (unsigned *)(packed + n);
+    m5_gpu::flash_prefill_jobs<B><<<1, 512, 0, stream>>>(work, count);
+    if (!m5_gpu::ok_launch("Flash route tiles")) return -1;
+    m5_gpu::flash_split_tokens<<<(n + 255) / 256, 256, 0, stream>>>(
+            packed, (const float4 *)latent->ptr, n);
+    if (!m5_gpu::ok_launch("Flash latent split")) return -1;
+    m5_gpu::flash_prefill_q2<true><<<dim3(F / 128, panels), 256, 0, stream>>>(
+            (float *)hidden->ptr, (const float *)packed, list, count, work, up, T, clamp);
+    if (!m5_gpu::ok_launch("Flash prefill up")) return -1;
+    m5_gpu::flash_prefill_q2<false><<<dim3(K / 128, panels), 256, 0, stream>>>(
+            (float *)part->ptr, (const float *)hidden->ptr, list, count, work, down, T, 0.f);
+    return m5_gpu::ok_launch("Flash prefill down") ? 1 : -1;
+}
+
 extern "C" int ds4_gpu_m5_flash_q2_group(
         ds4_gpu_tensor *out, ds4_gpu_tensor *h, ds4_gpu_tensor *part, ds4_gpu_tensor *groups,
         const ds4_gpu_tensor *latent, const ds4_gpu_tensor *idx, const ds4_gpu_tensor *wt,
@@ -2170,13 +2760,17 @@ extern "C" int ds4_gpu_m5_flash_q2_group(
     const char *up = m5_gpu::weight_ptr(map, size, up_off, bytes);
     const char *dn = m5_gpu::weight_ptr(map, size, dn_off, bytes);
     if (!up || !dn) return 0;
+    if (((uintptr_t)up | (uintptr_t)dn) & 3u) return 0;
+    if (((uintptr_t)part->ptr | (uintptr_t)h->ptr) & 15u) return 0;
     const int *ids = (const int *)idx->ptr;
     auto stream = cuda_decode_stream();
     auto *list = (uint32_t *)groups->ptr;
     m5_gpu::flash_route_groups<<<1, 128, 0, stream>>>(list, ids, T * 10);
-    m5_gpu::flash_grouped_q2<true><<<dim3(1792, T * 10), 128, 0, stream>>>(
-        (float *)h->ptr, (const float *)latent->ptr, list, ids, up, clamp);
-    m5_gpu::flash_grouped_q2<false><<<dim3(384, T * 10), 128, 0, stream>>>(
+    // The down scratch is free until the up projection completes.
+    m5_gpu::flash_transpose<<<T * 3, 128, 0, stream>>>((float *)part->ptr, (const float *)latent->ptr);
+    m5_gpu::flash_grouped_q2<true><<<dim3(3584, T * 10), 64, 0, stream>>>(
+        (float *)h->ptr, (const float *)part->ptr, list, ids, up, clamp);
+    m5_gpu::flash_grouped_q2<false><<<dim3(768, T * 10), 64, 0, stream>>>(
         (float *)part->ptr, (const float *)h->ptr, list, ids, dn, clamp);
     m5_gpu::flash_grouped_reduce<<<dim3(12, T), 128, 0, stream>>>(
         (float *)out->ptr, (const float *)part->ptr, ids, (const float *)wt->ptr);
@@ -2364,6 +2958,98 @@ extern "C" int ds4_gpu_m5_flash_pair_norm_tensor(
     return m5_gpu::ok_launch("Mistral 5 Flash MTP input");
 }
 
+extern "C" int ds4_gpu_m5_flash_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x, const void *map, uint64_t size,
+        const uint64_t *offsets, const uint32_t *rows, uint32_t n, uint32_t T, uint32_t K) {
+    if (!g_cublas_ready || g_quality_mode || !ds4_rocm_is_gfx1151() ||
+        (T < 512 && (T < 2 || T > 8)) || T > INT_MAX ||
+        K < 1536 || K > 22528 || K % 128 || !n || n > 6 || (n != 1 && K != 5632)) return 0;
+    if (!out || !offsets || !rows || !m5_gpu::has_bytes(x, (uint64_t)T * K * 4)) return -1;
+    if ((uintptr_t)x->ptr % 16) return 0;
+    const uint64_t stride = (uint64_t)(K / 32) * 34;
+    const char *weights[6];
+    unsigned largest = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const unsigned M = rows[i];
+        if (M < 1536 ? (n == 1 || (M != 40 && M != 120 && M != 256)) : (M > 22528 || M % 256)) return 0;
+        if (!m5_gpu::has_bytes(out[i], (uint64_t)T * M * 4)) return -1;
+        weights[i] = m5_gpu::weight_ptr(map, size, offsets[i], M * stride);
+        if (!weights[i]) return -1;
+        if ((uintptr_t)weights[i] % 2) return 0;
+        largest = std::max(largest, M);
+    }
+
+    if (T <= 8) {
+        if (n != 3 && n != 6) return 0;
+        const unsigned gdp[] = {5120, 15360, 7680, 40, 120, 2560};
+        const unsigned mqa[] = {8192, 256, 256};
+        m5_gpu::flash_mixer_q8_view v = {};
+        for (unsigned i = 0; i < n; ++i) {
+            if (rows[i] != (n == 6 ? gdp[i] : mqa[i])) return 0;
+            v.out[i] = (float *)out[i]->ptr;
+            v.weights[i] = weights[i];
+        }
+        auto *input = (const float *)x->ptr;
+        m5_gpu::flash_verify_rows(T, [&](auto count) {
+            constexpr unsigned R = decltype(count)::value;
+            constexpr unsigned O = R <= 3 ? 1 : 2;
+            constexpr unsigned U = R == 7 ? 4 : (R == 4 || R == 5) ? 1 : 2;
+            if (n == 6) {
+                m5_gpu::flash_mixer_q8<R, O, U, true><<<30880 / (4 * O), 128, 0, cuda_decode_stream()>>>(v, input);
+            } else {
+                m5_gpu::flash_mixer_q8<R, O, U, false><<<8704 / (4 * O), 128, 0, cuda_decode_stream()>>>(v, input);
+            }
+        });
+        return m5_gpu::ok_launch("Flash Q8 mixer") ? 1 : -1;
+    }
+
+    // All of the mixer's input projections read the same normalized rows.
+    const uint64_t bytes = (uint64_t)T * K * sizeof(__half);
+    auto *xh = (__half *)cuda_tmp_alloc(bytes + ((uint64_t)T + largest) * sizeof(float), "Flash Q8 prefill");
+    if (!xh) return -1;
+    auto *xs = (float *)((char *)xh + bytes);
+    auto *ws = xs + T;
+    auto stream = cuda_decode_stream();
+    auto pack = [&](auto width) {
+        m5_gpu::flash_pack_half<decltype(width)::value><<<T, 256, 0, stream>>>(xs, xh, (const float *)x->ptr, K);
+    };
+    if (K <= 2048) pack(std::integral_constant<unsigned, 2>{});
+    else if (K <= 6144) pack(std::integral_constant<unsigned, 6>{});
+    else if (K <= 8192) pack(std::integral_constant<unsigned, 8>{});
+    else if (K <= 12288) pack(std::integral_constant<unsigned, 12>{});
+    else if (K <= 16384) pack(std::integral_constant<unsigned, 16>{});
+    else pack(std::integral_constant<unsigned, 22>{});
+    if (!m5_gpu::ok_launch("Flash Q8 activation scales")) return -1;
+
+    // Keep the direct path's FP32 additions at every segment boundary.
+    const unsigned segment = K > 4096 ? 1024 : K;
+    for (unsigned i = 0; i < n; i++) {
+        const unsigned M = rows[i];
+        auto *y = (float *)out[i]->ptr;
+        const char *w = weights[i];
+        m5_gpu::flash_pack_scale<8><<<M, 256, 0, stream>>>(ws, w, K);
+        if (!m5_gpu::ok_launch("Flash Q8 weight scales")) return -1;
+        auto *q = (const unsigned char *)w;
+        if (M < 1536) {
+            for (unsigned begin = 0; begin < K; begin += segment) {
+                unsigned length = std::min(segment, K - begin);
+                qwen4_rocm::qwen_q8_direct<8, 32, 128, 8, 4>
+                        <<<dim3((M + 127) / 128, (T + 31) / 32), 256, 0, stream>>>(
+                                y, q, xh, xs, ws, T, K, M, begin, length);
+            }
+        } else {
+            auto launch = [&](auto group) {
+                m5_gpu::flash_dense_q8<decltype(group)::value><<<dim3(M / 256, (T + 95) / 96), 512, 0, stream>>>(
+                        y, q, xh, xs, ws, T, K, M);
+            };
+            if (K <= 15360) launch(std::integral_constant<unsigned, 6>{});
+            else launch(std::integral_constant<unsigned, 1>{});
+        }
+        if (!m5_gpu::ok_launch("Flash Q8 prefill")) return -1;
+    }
+    return 1;
+}
+
 extern "C" int ds4_gpu_m5_flash_mass_tensor(ds4_gpu_tensor *arg, const ds4_gpu_tensor *scores) {
     if (!m5_gpu::has_bytes(arg, 2 * sizeof(int32_t)) ||
         !m5_gpu::has_bytes(scores, 262144 * sizeof(float))) return 0;
@@ -2373,7 +3059,7 @@ extern "C" int ds4_gpu_m5_flash_mass_tensor(ds4_gpu_tensor *arg, const ds4_gpu_t
 }
 
 extern "C" int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-        const void *model_map, uint64_t model_size, uint64_t w_offset, int wide_mtp) {
+        const void *model_map, uint64_t model_size, uint64_t w_offset, int wide_mtp, int greedy) {
     constexpr unsigned V = 262144, E = 5632, stride = E / 32 * 34;
     if (!m5_gpu::has_bytes(out, V * sizeof(float)) ||
         !m5_gpu::has_bytes(x, E * sizeof(float)) || ((uintptr_t)x->ptr & 15u)) return 0;
@@ -2386,10 +3072,20 @@ extern "C" int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     } else {
         /* The screen ranks draft candidates only. Each survivor still
          * consumes all E columns. The target always evaluates every ID. */
-        const unsigned cut = wide_mtp ? 768u : E / 4;
-        qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, cuda_decode_stream()>>>(scores, w, input, 1, cut, V, stride);
+        const bool cascade = wide_mtp && greedy;
+        const unsigned cut = !wide_mtp ? E / 4 : cascade ? 384u : 768u;
+        auto stream = cuda_decode_stream();
+        qwen4_rocm::matvec_q8<1><<<V/4, 128, 0, stream>>>(scores, w, input, 1, cut, V, stride);
         if (!m5_gpu::ok_launch("Mistral 5 draft screen")) return 0;
-        m5_gpu::flash_draft_finish_kernel<<<V/64, 128, 0, cuda_decode_stream()>>>(scores, w, input, cut);
+        if (cascade) {
+            // Nested groups of four and 32 preserve the original IDs.
+            // The final 8192 rows use all 5632 predictor channels.
+            m5_gpu::flash_draft_finish_kernel<4><<<V/16, 128, 0, stream>>>(scores, w, input, cut, 768);
+            if (!m5_gpu::ok_launch("Flash draft refinement")) return 0;
+            m5_gpu::flash_draft_finish_kernel<32><<<V/128, 128, 0, stream>>>(scores, w, input, 768, E);
+        } else {
+            m5_gpu::flash_draft_finish_kernel<16><<<V/64, 128, 0, stream>>>(scores, w, input, cut, E);
+        }
     }
     return m5_gpu::ok_launch("Mistral 5 draft head");
 }
@@ -2419,6 +3115,17 @@ extern "C" int ds4_gpu_m5_dense_gemv_tensor(
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_offset, (uint64_t)out_dim * stride);
     if (!W) return 0;
 #ifdef __HIP_PLATFORM_AMD__
+    if (weight_type == 0 && in_dim == 5632 && out_dim == 512 &&
+        n_tokens >= 820 && n_tokens <= 6144) {
+        if (!g_cublas_ready || g_quality_mode ||
+            (((uintptr_t)x->ptr | (uintptr_t)out->ptr | (uintptr_t)W) & 15u))
+            return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset,
+                                             in_dim, out_dim, x, n_tokens);
+        const dim3 grid(16, (n_tokens + 127) / 128);
+        m5_gpu::flash_router_prefill<<<grid, 128, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)W, (const float *)x->ptr, n_tokens);
+        return m5_gpu::ok_launch("Flash prefill router");
+    }
     if (weight_type == 0 && in_dim == 5632 && out_dim == 512 && n_tokens >= 2 && n_tokens <= 8) {
         m5_gpu::flash_verify_rows(n_tokens, [&](auto n) {
             m5_gpu::flash_router_rows_kernel<decltype(n)::value><<<512, 256, 0, cuda_decode_stream()>>>(
@@ -2428,6 +3135,12 @@ extern "C" int ds4_gpu_m5_dense_gemv_tensor(
     }
     if (weight_type == 8 && n_tokens >= 2 && n_tokens <= 8 &&
         !(in_dim & 127u) && !(out_dim & 3u) && !((uintptr_t)x->ptr & 15u) && ds4_rocm_is_gfx1151()) {
+        // Short projections have too few output waves to fill the GPU.
+        if (in_dim == 5632 && out_dim <= 128) {
+            m5_gpu::flash_panel_q8<1, 1, 8><<<dim3(out_dim / 4, n_tokens), 128, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, W, (const float *)x->ptr, in_dim, out_dim, stride);
+            return m5_gpu::ok_launch("Flash narrow Q8 projection");
+        }
         m5_gpu::flash_verify_rows(n_tokens, [&](auto n) {
             constexpr unsigned T = decltype(n)::value;
             constexpr unsigned O = T <= 3 ? 1 : 2;
