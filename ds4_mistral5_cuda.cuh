@@ -323,8 +323,8 @@ struct flash_mixer_q8_view {
     const char *weights[6];
 };
 
-// Every boundary is a multiple of eight outputs, so a workgroup never
-// straddles two matrices even with two rows per wave.
+// All projection boundaries are multiples of eight. Each wave stays
+// inside one matrix, even if a block covers two adjacent matrices.
 template<unsigned T, unsigned O, int UNROLL, bool GDP>
 __global__ __launch_bounds__(128)
 void flash_mixer_q8(flash_mixer_q8_view v, const float *__restrict__ x) {
@@ -1605,9 +1605,9 @@ __global__ __launch_bounds__(512) void flash_prefill_jobs(unsigned *work, const 
     constexpr unsigned cols = 16*B;
     const unsigned n = ((unsigned)counts[e] + cols-1)/cols;
     // Sum both counts in one scan. With T <= 6144 and ten routes
-    // there are at most 61440 items and 1472 jobs. Each job packs
-    // the expert, 64-row panel index and first hidden row in 9/7/16 bits.
-    static_assert(B==4);
+    // there are at most 61440 items and 1280 jobs. Each job packs
+    // the expert, 80-row panel index and first hidden row in 9/7/16 bits.
+    static_assert(B==5);
     unsigned total = n + ((unsigned)counts[e] << 16);
     #pragma unroll
     for (unsigned j = 1; j < 32; j *= 2) {
@@ -1629,18 +1629,18 @@ __global__ __launch_bounds__(512) void flash_prefill_jobs(unsigned *work, const 
 template<bool up>
 __global__ __launch_bounds__(256) void flash_prefill_q2(float *out, const float *x,
         const int *lists, const int *counts, const unsigned *work, const char *weights, unsigned T, float clamp) {
-    constexpr unsigned B = 4, top_k = 10, cols = up ? 1536 : 7168, rows = up ? 7168 : 1536;
+    constexpr unsigned B = 5, top_k = 10, cols = up ? 1536 : 7168, rows = up ? 7168 : 1536;
     constexpr uint64_t stride = cols / 256 * 84;
     using b16 = __bf16 __attribute__((ext_vector_type(16)));
     using qwen4_rocm::float8;
     const unsigned index = blockIdx.y;
     if (index >= work[0]) return;
     const unsigned task = work[index + 1];
-    const unsigned e = task & 511u, first = ((task >> 9) & 127u) * 64, count = counts[e];
+    const unsigned e = task & 511u, first = ((task >> 9) & 127u) * 80, count = counts[e];
     // The hidden rows of one job are adjacent within each 128-channel
     // block. Only the final projection scatters back to route order.
     const unsigned offset = task >> 16;
-    const unsigned nr = count-first < 64 ? count-first : 64;
+    const unsigned nr = count-first < 80 ? count-first : 80;
     constexpr unsigned S = 128;
     const int *list = lists + e * T;
     const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -2729,7 +2729,7 @@ extern "C" int ds4_gpu_m5_flash_try_prefill_pair(
     auto stream = cuda_decode_stream();
     const int *list = (const int *)lists->ptr, *count = (const int *)counts->ptr;
     const unsigned n = T * (K / 4);
-    constexpr unsigned B = 4;
+    constexpr unsigned B = 5;
     const unsigned panels = NE + (T * routes) / (16 * B);
     auto *packed = (uint4 *)cuda_tmp_alloc(n * sizeof(uint4) + (panels + 1) * sizeof(unsigned), "Flash prefill scratch");
     if (!packed) return -1;
@@ -2992,8 +2992,10 @@ extern "C" int ds4_gpu_m5_flash_project_q8_tensor(
         auto *input = (const float *)x->ptr;
         m5_gpu::flash_verify_rows(T, [&](auto count) {
             constexpr unsigned R = decltype(count)::value;
-            constexpr unsigned O = R <= 3 ? 1 : 2;
-            constexpr unsigned U = R == 7 ? 4 : (R == 4 || R == 5) ? 1 : 2;
+            // More outputs share the same inputs on wide panels. At
+            // seven or eight rows, limit unrolling to avoid VGPR spills.
+            constexpr unsigned O = R <= 3 ? 1 : R == 4 ? 2 : 8;
+            constexpr unsigned U = R == 4 || R >= 7 ? 1 : 2;
             if (n == 6) {
                 m5_gpu::flash_mixer_q8<R, O, U, true><<<30880 / (4 * O), 128, 0, cuda_decode_stream()>>>(v, input);
             } else {
@@ -3143,6 +3145,15 @@ extern "C" int ds4_gpu_m5_dense_gemv_tensor(
         }
         m5_gpu::flash_verify_rows(n_tokens, [&](auto n) {
             constexpr unsigned T = decltype(n)::value;
+            // The vocabulary provides enough rows to share the panel
+            // between four outputs without starving the other waves.
+            if constexpr (T >= 3) {
+                if (in_dim == 5632 && out_dim == 262144) {
+                    m5_gpu::flash_panel_q8<T, 4, 2><<<out_dim / 16, 128, 0, cuda_decode_stream()>>>(
+                            (float *)out->ptr, W, (const float *)x->ptr, in_dim, out_dim, stride);
+                    return;
+                }
+            }
             constexpr unsigned O = T <= 3 ? 1 : 2;
             constexpr unsigned U = T <= 3 || T == 8 ? 2 : T <= 5 ? 1 : 4;
             m5_gpu::flash_panel_q8<T, O, U><<<(out_dim / O + 3) / 4, 128, 0, cuda_decode_stream()>>>(

@@ -94553,6 +94553,7 @@ static bool m5_flash_restore_prefix(ds4_m5_gpu_graph *g, uint32_t keep) {
  * is already committed. Reuse normalized predictor readouts to extend
  * the draft, then discard their keys before updating the target state. */
 static int m5_flash_verify(ds4_session *s, int first, int draft, bool ignore_eos,
+                           float temperature, int top_k, float top_p, float min_p, uint64_t *rng,
                            int *accepted, int cap, char *err, size_t errlen) {
     ds4_m5_gpu_graph *g = &s->m5_graph;
     ds4_engine *e = s->engine;
@@ -94574,18 +94575,34 @@ static int m5_flash_verify(ds4_session *s, int first, int draft, bool ignore_eos
     for (uint32_t r = g->mtp_recent; r; r >>= 4) credit += (int)(r & 15u) - 3;
     // A deeper prediction matters only when every preceding draft
     // matches the target. Check the final proposal even at capacity.
+    // With min-p alone both samplers walk token IDs in order. Try the
+    // same random draw on a sharper draft, without advancing the caller.
+    const bool draw = rng && top_k <= 0 && top_p >= 1.0f && min_p > 0.0f;
+    uint64_t draft_rng = draw ? *rng : 0;
     float survival = 1.0f;
     for (;;) {
-        const float floor = credit < 0 ? 0.20f : width == 2 ? 0.30f : 0.40f;
+        const float floor = draw ? 0.40f : credit < 0 ? 0.20f : width == 2 ? 0.30f : 0.40f;
         // Discount uncertain recursive predictions. The first
         // prediction uses a committed readout, so its discount is zero.
+        const float previous = survival;
         const float p = g->mtp_confidence;
         survival *= p - (1.0f - survival) * (p * (1.0f - p));
         if (survival < floor) {
-            width--;
+            // A very weak continuation after a borderline proposal
+            // also makes its previous unverified token less useful.
+            width -= (!rng && width > 2 && p < 0.40f && previous < 0.90f) ? 2u : 1u;
             break;
         }
-        if (width >= limit || survival < 0.70f || ds4_token_is_stop(e, tokens[width - 1])) break;
+        if (draw && temperature <= 1.0f && p * (1.0f + min_p) > 1.0f) {
+            // The estimated mass outside the best draft is below the
+            // min-p cutoff. Keep its ID and advance only the draft RNG.
+            (void)sample_rng_f32(&draft_rng);
+        } else if (draw) {
+            if (!ds4_gpu_tensor_read(g->mtp_logits, 0, s->logits, row)) goto failed;
+            tokens[width - 1] = sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature * (2.0f / 3.0f),
+                                                   0, 1.0f, min_p, &draft_rng, s->sample_probs);
+        }
+        if (width >= limit || survival < (draw ? 0.60f : 0.70f) || ds4_token_is_stop(e, tokens[width - 1])) break;
         if (!ds4_gpu_tensor_copy(g->mtp_h, 0, g->mtp_xn, 0, DS4_N_EMBD * sizeof(float))) goto failed;
         int32_t next = -1;
         if (!m5_graph_mtp_predict_ex(g, m, w, 0, tokens[width - 1], NULL, &next, true) ||
@@ -94597,9 +94614,22 @@ static int m5_flash_verify(ds4_session *s, int first, int draft, bool ignore_eos
     s->m5_argmax_valid = false;
     if (!m5_graph_forward_tokens_ex(g, m, w, tokens, width, true, NULL, ids)) goto failed;
     uint32_t keep = 1;
-    while (keep < width && ids[keep - 1] == tokens[keep]) {
+    /* A failed proposal leaves the caller at the same point in its
+     * random sequence as ordinary target sampling. Publish the advanced
+     * state only after the entire committed prefix is ready. */
+    uint64_t committed_rng = rng ? *rng : 0;
+    while (keep < width) {
+        int target = ids[keep - 1];
+        uint64_t peek = committed_rng;
+        if (rng) {
+            if (!ds4_gpu_tensor_read(g->logits, (keep - 1u) * row, s->logits, row)) goto failed;
+            target = sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k, top_p, min_p,
+                                        &peek, s->sample_probs);
+        }
+        if (target != tokens[keep]) break;
         const bool stop = ds4_token_is_stop(e, tokens[keep]);
         if (ignore_eos && stop) break;
+        committed_rng = peek;
         keep++;
         if (stop) break;
     }
@@ -94610,9 +94640,12 @@ static int m5_flash_verify(ds4_session *s, int first, int draft, bool ignore_eos
     /* token_ids and mtp_h still contain the target panel. Only its
      * committed prefix is allowed to enter the predictor's KV cache. */
     if (keep > 1 && !m5_flash_keys(g, m, w, keep, true)) goto failed;
-    if (!ds4_gpu_tensor_read(g->logits, (keep - 1u) * row, s->logits, row)) goto failed;
+    /* A rejected sample already read the final committed row. */
+    if ((!rng || keep == width) &&
+        !ds4_gpu_tensor_read(g->logits, (keep - 1u) * row, s->logits, row)) goto failed;
+    if (rng) *rng = committed_rng;
     s->m5_argmax_tok = ids[keep - 1];
-    s->m5_argmax_valid = true;
+    s->m5_argmax_valid = !rng;
     for (uint32_t i = 0; i < keep; i++) {
         accepted[i] = tokens[i];
         token_vec_push(&s->checkpoint, tokens[i]);
@@ -94686,8 +94719,9 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, bool ignor
     else if (use_gpu) {
         const uint32_t h_row = s->m5_graph.mtp_h_rows - 1u;
         int32_t draft_i32 = -1;
+        const bool extend = temperature <= 0.0f || (rng && s->m5_graph.verify_cap > 2);
         ok = m5_graph_mtp_predict_ex(&s->m5_graph, m, w, h_row, first_token,
-                                      NULL, &draft_i32, temperature <= 0.0f);
+                                      NULL, &draft_i32, extend);
         if (ok) draft = (int)draft_i32;
     }
 #endif
@@ -94703,8 +94737,10 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, bool ignor
     const bool gpu_greedy = !ignore_eos && use_gpu && temperature <= 0.0f;
 #endif
 #if defined(DS4_ROCM_BUILD) && defined(DS4_HAS_MISTRAL5_GPU)
-    if (gpu_greedy && s->m5_graph.verify_cap > 2) {
-        return m5_flash_verify(s, first_token, draft, ignore_eos, accepted, accepted_cap, err, errlen);
+    if (use_gpu && s->m5_graph.verify_cap > 2 && (gpu_greedy || (temperature > 0.0f && rng))) {
+        return m5_flash_verify(s, first_token, draft, ignore_eos,
+                               temperature, top_k, top_p, min_p, gpu_greedy ? NULL : rng,
+                               accepted, accepted_cap, err, errlen);
     }
 #endif
     float *verify_logits = gpu_greedy ? NULL : xmalloc(2u * (size_t)V * sizeof(float));
