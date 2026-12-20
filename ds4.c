@@ -66738,6 +66738,8 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows);
 #endif
 
+static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
+
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
@@ -66756,6 +66758,12 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     }
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
+    if (ds4_model_is_mistral5()) {
+        const uint32_t rows = (uint32_t)s->checkpoint.len;
+        return (DS4_SESSION_PAYLOAD_U32_FIELDS + (uint64_t)rows) * sizeof(uint32_t) +
+               (uint64_t)DS4_N_VOCAB * sizeof(float) +
+               mistral5_payload_tensor_bytes(rows);
+    }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
         if (!s->ds41_graph_ready || !s->ds41_graph.valid ||
