@@ -94552,7 +94552,7 @@ static bool m5_flash_restore_prefix(ds4_m5_gpu_graph *g, uint32_t keep) {
 /* The first projection used the last true target readout, so its key
  * is already committed. Reuse normalized predictor readouts to extend
  * the draft, then discard their keys before updating the target state. */
-static int m5_flash_verify(ds4_session *s, int first, int draft, bool ignore_eos,
+static int m5_flash_verify(ds4_session *s, int first, int draft,
                            float temperature, int top_k, float top_p, float min_p, uint64_t *rng,
                            int *accepted, int cap, char *err, size_t errlen) {
     ds4_m5_gpu_graph *g = &s->m5_graph;
@@ -94626,12 +94626,12 @@ static int m5_flash_verify(ds4_session *s, int first, int draft, bool ignore_eos
             target = sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k, top_p, min_p,
                                         &peek, s->sample_probs);
         }
-        if (target != tokens[keep]) break;
-        const bool stop = ds4_token_is_stop(e, tokens[keep]);
-        if (ignore_eos && stop) break;
+        /* The caller handles stops before evaluation. Leave the stop
+         * and its RNG draw for that check, so the checkpoint ends at
+         * the last visible token even when a draft predicted EOS. */
+        if (target != tokens[keep] || ds4_token_is_stop(e, target)) break;
         committed_rng = peek;
         keep++;
-        if (stop) break;
     }
     if (keep < width && !m5_flash_restore_prefix(g, keep)) goto failed;
     g->pos = pos + keep;
@@ -94738,7 +94738,7 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, bool ignor
 #endif
 #if defined(DS4_ROCM_BUILD) && defined(DS4_HAS_MISTRAL5_GPU)
     if (use_gpu && s->m5_graph.verify_cap > 2 && (gpu_greedy || (temperature > 0.0f && rng))) {
-        return m5_flash_verify(s, first_token, draft, ignore_eos,
+        return m5_flash_verify(s, first_token, draft,
                                temperature, top_k, top_p, min_p, gpu_greedy ? NULL : rng,
                                accepted, accepted_cap, err, errlen);
     }
