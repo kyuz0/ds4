@@ -46358,14 +46358,13 @@ static owned_str owned_copy(const char *ptr, uint64_t len) {
 
 /* Look up the merge rank for two adjacent BPE symbols. */
 static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b) {
-    uint64_t len = a->len + 1 + b->len;
+    const size_t gap = vocab->tiktoken_bpe ? 0u : 1u;
+    uint64_t len = a->len + gap + b->len;
     char stack[512];
     char *buf = len <= sizeof(stack) ? stack : xmalloc((size_t)len);
-
-    memcpy(buf, a->ptr, (size_t)a->len);
-    buf[a->len] = ' ';
-    memcpy(buf + a->len + 1, b->ptr, (size_t)b->len);
-
+    memcpy(buf, a->ptr, a->len);
+    if (gap) buf[a->len] = ' ';
+    memcpy(buf + a->len + gap, b->ptr, b->len);
     int rank = -1;
     table_get(vocab->tiktoken_bpe ? &vocab->token_to_id : &vocab->merge_rank, buf, len, &rank);
     if (vocab->tiktoken_bpe &&

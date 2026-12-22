@@ -552,7 +552,7 @@ def test_tekken_pieces(tmp: str) -> None:
     # must keep those larger tokens out of the result.
     vocab, special = m5c.build_synthetic_tekken_tokens()
     pieces = ["Hello", "World", "HelloWorld", "234", "567", "1234567",
-              "π", "Γεια", "πΓεια", "Ａbc", "ＡbcWorld"]
+              "π", "Γεια", "πΓεια", "Ａbc", "ＡbcWorld", "ke", "key"]
     for i, piece in enumerate(pieces):
         vocab[600+i] = m5c.gpt2_encode_bytes(piece.encode())
     w = m5c.GGUFWriter()
@@ -564,7 +564,11 @@ def test_tekken_pieces(tmp: str) -> None:
              "-p", "HelloWorld1234567πΓειαＡbcWorld"])
     ids = json.loads(re.search(r"\[[0-9,\s]+\]", p.stdout).group(0))
     assert ids == [600, 601, special + ord("1"), 603, 604, 606, 607, 609, 601], ids
-    print("[PASS] Tekken case transitions and right-aligned number groups")
+    # No whole-piece hit for keyz. Merge k+e then ke+y by vocabulary ID.
+    p = run([DS4_BIN, "--cpu", "-m", path, "--raw", "--dump-tokens", "-p", "keyz"])
+    ids = json.loads(re.search(r"\[[0-9,\s]+\]", p.stdout).group(0))
+    assert ids == [612, special + ord("z")], ids
+    print("[PASS] Tekken case transitions, number groups and partial word merges")
 
 
 def test_tokenizer_and_generation(tmp: str) -> None:

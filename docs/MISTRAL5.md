@@ -596,6 +596,18 @@ single batched prefill in both modes.
 
 ## Checks for implementation errors
 
+### Checking Tekken input IDs on the gfx1151 fork
+
+For Flash and Nano, Tekken looks up the concatenated bytes of adjacent pieces when a word has no whole vocabulary entry. A space between those pieces changes the lookup and can split a command field such as `keystrokes` into individual letters. Update the engine and start a fresh conversation when moving from an affected build. The GGUF weights are unchanged.
+
+To check a build, compare the first line of this command with stock DwarfStar using the same GGUF and prompt. It lists the input token IDs. The Mistral 5 parity suite also checks a synthetic word that requires two successive merges.
+
+```sh
+./ds4 --cpu -m "$model" --raw --dump-tokens -p '{"keystrokes":"pwd","duration":1}'
+```
+
+### Upstream model checks
+
 * We compared 40,756 token IDs from code, multilingual text and Unicode
   edge cases with Mistral's Tekken tokenizer. All matched. We also checked
   the low, high and max chat settings against `mistral-common`.
