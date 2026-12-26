@@ -1509,15 +1509,19 @@ __global__ void dense_gemv_kernel(float *out, const char *W, const float *x,
 /* MXFP4 is exact in BF16. Use three BF16 terms for its activation.
  * For Q2_K split both operands and keep the leading product and both
  * first-order corrections. The residual product is omitted in fast mode. */
-// Share each decoded Q2_K weight tile across up to 32 routed tokens.
-template<unsigned TYPE, unsigned B = (TYPE == 10 ? 2 : 1)>
+// B counts the 16-route products that share each decoded weight tile.
+template<unsigned TYPE, unsigned B>
 __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
         const int *lists, const int *counts, const int *slots, const char *weights,
         unsigned T, unsigned top_k, unsigned cols, unsigned rows, uint64_t stride, bool up, float clamp) {
     using b16 = __bf16 __attribute__((ext_vector_type(16)));
     using qwen4_rocm::float8;
-    const unsigned e = blockIdx.y, count = counts[e];
-    if (blockIdx.z * (16 * B) >= count) return;
+    // Keep adjacent tiles of the same Nano expert close in the launch grid.
+    constexpr bool nano = TYPE == 39 && B == 2;
+    const unsigned e = nano ? blockIdx.z : blockIdx.y, count = counts[e];
+    const unsigned tile = nano ? blockIdx.y : blockIdx.z;
+    const unsigned tiles = nano ? gridDim.y : gridDim.z;
+    if (tile * (16 * B) >= count) return;
     const int *list = lists + e * T;
     const unsigned slot = slots ? slots[list[0]] : e;
     const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -1526,7 +1530,7 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
     constexpr int nw = TYPE == 10 ? 2 : 1;
     constexpr int nx = TYPE == 10 ? 2 : 3;
     __shared__ __bf16 w[nw][64][40], a[nx][16 * B][40];
-    for (unsigned first = blockIdx.z * (16 * B); first < count; first += 16 * B * gridDim.z) {
+    for (unsigned first = tile * (16 * B); first < count; first += 16 * B * tiles) {
         unsigned src[B];
 #pragma unroll
         for (unsigned b = 0; b < B; b++) {
@@ -2729,14 +2733,19 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
 #ifdef __HIP_PLATFORM_AMD__
     const bool q2_tiles = type == 10 && !pool && pairs >= 16u * ne && cols % 256 == 0;
     if ((type == 39 || q2_tiles) && ds4_rocm_is_gfx1151() && !g_quality_mode) {
-        const dim3 tiles(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
-        auto launch = [&](auto quant) {
-            m5_gpu::expert_wmma<decltype(quant)::value><<<tiles, 128, 0, cuda_decode_stream()>>>(
-                (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
-                pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp);
-        };
-        if (q2_tiles) launch(std::integral_constant<unsigned, 10>{});
-        else launch(std::integral_constant<unsigned, 39>{});
+        // Nano's resident projections average 40 routes per expert at T=2048.
+        // Keep single tiles for short lists and for streamed expert slots.
+        const bool nano = type == 39 && !pool && ne == 512 && top_k == 10 && pairs >= 16u * ne &&
+            (up ? cols == 768 && rows == 4096 : cols == 4096 && rows == 768);
+        const unsigned split = tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1;
+        const dim3 tiles(rows / 64, nano ? split : ne, nano ? ne : split);
+#define M5_WMMA(Q, B) m5_gpu::expert_wmma<Q, B><<<tiles, 128, 0, cuda_decode_stream()>>>( \
+            (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr, \
+            pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp)
+        if (q2_tiles) M5_WMMA(10, 2);
+        else if (nano) M5_WMMA(39, 2);
+        else M5_WMMA(39, 1);
+#undef M5_WMMA
         return m5_gpu::ok_launch("Mistral 5 expert WMMA");
     }
 #else
