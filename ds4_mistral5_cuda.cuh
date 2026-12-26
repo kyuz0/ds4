@@ -1513,6 +1513,13 @@ __global__ void dense_gemv_kernel(float *out, const char *W, const float *x,
 }
 
 #ifdef __HIP_PLATFORM_AMD__
+// All E2M1 levels have a zero low byte in binary16. Look up four
+// magnitudes at once, then insert the signs from their low nibbles.
+__device__ __forceinline__ unsigned mxfp4_half_bytes(unsigned codes) {
+    return __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, codes & 0x07070707u) |
+           ((codes & 0x08080808u) << 4);
+}
+
 /* MXFP4 is exact in BF16. Use three BF16 terms for its activation.
  * For Q2_K split both operands and keep the leading product and both
  * first-order corrections. The residual product is omitted in fast mode. */
@@ -1563,7 +1570,43 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
                     }
                 }
             }
-            if (TYPE == 39) {
+            b16 fragments[2];
+            if constexpr (nano) {
+                // Lanes 16 apart need identical WMMA rows. Each reads eight
+                // packed bytes, decodes both nibbles and exchanges half a row.
+                const uint8_t *block = (const uint8_t *)base + (wave * 16 + lane % 16) * stride + (k/32)*17;
+                const float scale = block[0] ? __uint_as_float((unsigned)block[0] << 23) : 0x1p-127f;
+#pragma unroll
+                for (unsigned i = 0; i < 8; i += 4) {
+                    unsigned packed;
+                    __builtin_memcpy(&packed, block + 1 + (lane/16)*8 + i, 4);
+#pragma unroll
+                    for (unsigned half = 0; half < 2; half++) {
+                        const unsigned bits = mxfp4_half_bytes(packed >> (half*4));
+#pragma unroll
+                        for (unsigned j = 0; j < 4; j += 2) {
+                            __bf16 pair[2];
+#pragma unroll
+                            for (unsigned p = 0; p < 2; p++) {
+                                const unsigned byte = (bits >> ((j+p)*8)) & 255u;
+                                pair[p] = (__bf16)(__half2float(__ushort_as_half(byte << 8)) * scale);
+                            }
+                            unsigned own;
+                            __builtin_memcpy(&own, pair, sizeof(own));
+#if defined(__gfx1151__)
+                            const unsigned other = __builtin_amdgcn_permlanex16(
+                                    own, own, 0x76543210, 0xfedcba98, true, false);
+#else
+                            const unsigned other = __shfl_xor(own, 16, 32);
+#endif
+                            const unsigned lo = lane < 16 ? own : other, hi = lane < 16 ? other : own;
+                            char *dst = (char *)&fragments[half] + (i+j)*2;
+                            __builtin_memcpy(dst, &lo, 4);
+                            __builtin_memcpy(dst+16, &hi, 4);
+                        }
+                    }
+                }
+            } else if (TYPE == 39) {
                 // Columns c and c+16 use the two nibbles of the same bytes.
                 // Give both to one lane so it can reuse the packed word and scale.
                 const unsigned c = (tid % 4) * 4;
@@ -1601,7 +1644,8 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
                         const unsigned wi = TYPE == 10 && j == 2 ? 1 : 0;
                         const unsigned xi = wi ? 0 : j;
                         b16 wr, xr;
-                        __builtin_memcpy(&wr, &w[wi][wave * 16 + lane % 16][i], sizeof(wr));
+                        if constexpr (nano) wr = fragments[i/16];
+                        else __builtin_memcpy(&wr, &w[wi][wave * 16 + lane % 16][i], sizeof(wr));
                         __builtin_memcpy(&xr, &a[xi][16*b + lane % 16][i], sizeof(xr));
                         acc[b][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[b][j]);
                     }
@@ -2137,13 +2181,10 @@ __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
 __device__ __forceinline__ float mxfp4_dot8(const uint8_t *q, float4 lo, float4 hi) {
     float2 w[4];
 #if defined(__HIP_PLATFORM_AMD__)
-    // All eight E2M1 magnitudes have a zero low byte in binary16.
     const uint32_t v = (uint32_t)q[0] | (uint32_t)q[1] << 8 |
                        (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
-    const uint32_t l = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, v & 0x07070707u) |
-                       ((v & 0x08080808u) << 4);
-    const uint32_t h = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, (v >> 4) & 0x07070707u) |
-                       (v & 0x80808080u);
+    const uint32_t l = mxfp4_half_bytes(v);
+    const uint32_t h = mxfp4_half_bytes(v >> 4);
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         w[i].x = __half2float(__ushort_as_half(((l >> (i*8)) & 255) << 8));
