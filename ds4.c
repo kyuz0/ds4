@@ -74766,17 +74766,21 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m, bool flash,
     const ds4_tensor *w[] = {gdp ? l->m5_gdp_q : l->attn_q, gdp ? l->m5_gdp_k : l->attn_k,
                              gdp ? l->m5_gdp_v : l->attn_v, l->m5_gdp_decay, l->m5_gdp_beta, l->m5_gdp_gate};
 #ifdef DS4_ROCM_BUILD
-    if (flash && w[0]->dim[0] == 5632) {
+    const uint64_t cols = w[0]->dim[0];
+    const bool nano = cols == 3072 && T >= 32 && !g->ssd_streaming;
+    if (nano || (flash && cols == 5632)) {
         uint64_t offs[6];
         uint32_t rows[6];
         bool q8 = true;
         for (uint32_t i = 0; i < n; i++) {
-            q8 = q8 && w[i]->type == DS4_TENSOR_Q8_0 && w[i]->dim[0] == 5632 && w[i]->dim[1] <= UINT32_MAX;
+            q8 = q8 && w[i]->type == DS4_TENSOR_Q8_0 && w[i]->dim[0] == cols && w[i]->dim[1] <= UINT32_MAX;
             offs[i] = w[i]->abs_offset;
             rows[i] = (uint32_t)w[i]->dim[1];
         }
         if (q8) {
-            int rc = ds4_gpu_m5_flash_project_q8_tensor(out, g->normed, m->map, m->size, offs, rows, n, T, 5632);
+            int rc = nano ?
+                ds4_gpu_m5_project_q8_tensor(out, g->normed, m->map, m->size, offs, rows, n, T, 3072) :
+                ds4_gpu_m5_flash_project_q8_tensor(out, g->normed, m->map, m->size, offs, rows, n, T, 5632);
             if (rc) return rc > 0;
         }
     }
@@ -76070,7 +76074,17 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         if (is_moe) {
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->rx, g->R, m->map, m->size,
                     l->m5_moe_sc_read->abs_offset, l->m5_moe_sc_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
-            ok = ok && m5_dense_mm(flash, g->router_logits, m, l->ffn_gate_inp, g->rx, T);
+#ifdef DS4_ROCM_BUILD
+            // Nano's DSA query has the same 3072 x 512 shape. Specialize only the gate.
+            if (!g->ssd_streaming && E == 3072 && NE == 512 && T >= 820 && T <= 2048 &&
+                l->ffn_gate_inp->type == DS4_TENSOR_F32) {
+                ok = ok && ds4_gpu_m5_dense_gemv_tensor(g->router_logits, g->rx, m->map, m->size,
+                        l->ffn_gate_inp->abs_offset, DS4_TENSOR_F32, T, E, NE);
+            } else
+#endif
+            {
+                ok = ok && m5_dense_mm(flash, g->router_logits, m, l->ffn_gate_inp, g->rx, T);
+            }
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
                     m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
                     g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);

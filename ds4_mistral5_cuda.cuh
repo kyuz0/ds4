@@ -430,14 +430,13 @@ static void flash_verify_rows(unsigned rows, F launch) {
     }
 }
 
-/* Flash router, 512 experts by 5632 channels. Match the FP32 library's
- * circular dot order within each group of 32 experts. A thread computes
- * four experts by eight tokens, alternating between two K tiles. */
+/* Nano and Flash have 512 experts. A thread computes four experts by
+ * eight tokens, keeping the circular traversal of the Flash FP32 product. */
+template<unsigned K>
 __global__ __launch_bounds__(128)
-void flash_router_prefill(float *__restrict__ out, const float *__restrict__ w,
-                          const float *__restrict__ x, unsigned T) {
+void router_prefill(float *__restrict__ out, const float *__restrict__ w,
+                    const float *__restrict__ x, unsigned T) {
 #pragma clang fp reassociate(off)
-    constexpr unsigned K = 5632;
     const unsigned tid = threadIdx.x;
     const unsigned first = blockIdx.y * 128;
     const unsigned expert = blockIdx.x * 32;
@@ -1045,9 +1044,9 @@ __global__ void dsa_scores_prefill(float *scores, const float *qi, const float *
 }
 
 #ifdef __HIP_PLATFORM_AMD__
-/* One wave per head, one lane per key. Stage contiguous key slices,
- * then reuse all 128 components for both positions of an MTP pair. */
-template<unsigned T>
+/* One wave per index head, one lane per key. Stage each key once for
+ * the four Nano or eight Flash heads and all rows of a verifier panel. */
+template<unsigned T, unsigned NH = 8>
 __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
         const float *keys, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t top_k, uint32_t stride) {
@@ -1057,9 +1056,10 @@ __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
     if (end <= top_k || first >= end) return;
     const unsigned lane = threadIdx.x % 32, h = threadIdx.x / 32;
     __shared__ float key[32][129];
-    __shared__ float dots[T][8][32];
+    static_assert(T <= NH);
+    __shared__ float dots[T][NH][32];
 #pragma unroll
-    for (unsigned r = h; r < 32; r += 8) {
+    for (unsigned r = h; r < 32; r += NH) {
         float4 v = {};
         if (first + r < end) v = ((const float4 *)keys)[(uint64_t)(first + r) * 32 + lane];
         key[r][4*lane] = v.x; key[r][4*lane+1] = v.y;
@@ -1070,7 +1070,7 @@ __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
 #pragma unroll 4
     for (unsigned d = 0; d < 128; d++) {
 #pragma unroll
-        for (unsigned t = 0; t < T; t++) p[t] += qi[(t*8+h)*128+d] * key[lane][d];
+        for (unsigned t = 0; t < T; t++) p[t] += qi[(t*NH+h)*128+d] * key[lane][d];
     }
 #pragma unroll
     for (unsigned t = 0; t < T; t++) dots[t][h][lane] = p[t];
@@ -1079,9 +1079,9 @@ __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
     if (h >= T || j > pos0 + h || pos0 + h < top_k) return;
     float s = 0;
 #pragma unroll
-    for (unsigned i = 0; i < 8; i++) {
+    for (unsigned i = 0; i < NH; i++) {
         const float dotp = dots[h][i][lane];
-        if (dotp > 0.0f) s += wi[h*8+i] * dotp;
+        if (dotp > 0.0f) s += wi[h*NH+i] * dotp;
     }
     scores[(uint64_t)h * stride + j] = s;
 }
@@ -1290,8 +1290,7 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
     if (head_dim == 256u) {
         const uint32_t lane = d % 32, warp = d / 32;
         const uint64_t row = ((uint64_t)t * n_heads + h) * 256u;
-        // With a single KV head, neighbouring queries share every
-        // key and value load. Their two online softmaxes are independent.
+        // Neighbouring queries share K/V loads but keep independent softmaxes.
         float query[H][8], accum[H][8] = {}, peak[H], den[H] = {};
 #pragma unroll
         for (int u = 0; u < H; u++) {
@@ -1326,32 +1325,40 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
                 peak[u] = next;
             }
         }
-        __shared__ float part[H][8][256], high[H][8], weight[H][8];
+        // Reduce four heads in pairs to keep the same LDS footprint as H=2.
+        // All waves must finish reading the first pair before reusing its slots.
+        constexpr int R = H == 4 ? 2 : H;
+        __shared__ float part[R][8][256], high[R][8], weight[R][8];
 #pragma unroll
-        for (int u = 0; u < H; u++) {
-            if (!lane) { high[u][warp] = peak[u]; weight[u][warp] = den[u]; }
+        for (int first_head = 0; first_head < H; first_head += R) {
+            if (first_head) __syncthreads();
 #pragma unroll
-            for (int i = 0; i < 8; i++) part[u][warp][32*i + lane] = accum[u][i];
-        }
-        __syncthreads();
+            for (int u = 0; u < R; u++) {
+                const int head = first_head + u;
+                if (!lane) { high[u][warp] = peak[head]; weight[u][warp] = den[head]; }
 #pragma unroll
-        for (int u = 0; u < H; u++) {
-            float m = high[u][0];
-#pragma unroll
-            for (int i = 1; i < 8; i++) m = fmaxf(m, high[u][i]);
-            float total = 0, val = 0;
-#pragma unroll
-            for (int i = 0; i < 8; i++) {
-                const float a = expf(high[u][i] - m);
-                total += a * weight[u][i];
-                val += a * part[u][i][d];
+                for (int i = 0; i < 8; i++) part[u][warp][32*i + lane] = accum[head][i];
             }
-            if (gridDim.z == 1) {
-                out[row + 256*u + d] = total > 0 ? val / total : 0;
-            } else {
-                float *p = out + (((t * n_heads + h) * gridDim.z + blockIdx.z) * 258u);
-                p[d] = val;
-                if (d == 0) { p[256] = m; p[257] = total; }
+            __syncthreads();
+#pragma unroll
+            for (int u = 0; u < R; u++) {
+                float m = high[u][0];
+#pragma unroll
+                for (int i = 1; i < 8; i++) m = fmaxf(m, high[u][i]);
+                float total = 0, val = 0;
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const float a = expf(high[u][i] - m);
+                    total += a * weight[u][i];
+                    val += a * part[u][i][d];
+                }
+                if (gridDim.z == 1) {
+                    out[row + 256*(first_head + u) + d] = total > 0 ? val / total : 0;
+                } else {
+                    float *p = out + (((t * n_heads + h) * gridDim.z + blockIdx.z) * 258u);
+                    p[d] = val;
+                    if (d == 0) { p[256] = m; p[257] = total; }
+                }
             }
         }
         return;
@@ -1506,18 +1513,29 @@ __global__ void dense_gemv_kernel(float *out, const char *W, const float *x,
 }
 
 #ifdef __HIP_PLATFORM_AMD__
+// All E2M1 levels have a zero low byte in binary16. Look up four
+// magnitudes at once, then insert the signs from their low nibbles.
+__device__ __forceinline__ unsigned mxfp4_half_bytes(unsigned codes) {
+    return __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, codes & 0x07070707u) |
+           ((codes & 0x08080808u) << 4);
+}
+
 /* MXFP4 is exact in BF16. Use three BF16 terms for its activation.
  * For Q2_K split both operands and keep the leading product and both
  * first-order corrections. The residual product is omitted in fast mode. */
-// Share each decoded Q2_K weight tile across up to 32 routed tokens.
-template<unsigned TYPE, unsigned B = (TYPE == 10 ? 2 : 1)>
+// B counts the 16-route products that share each decoded weight tile.
+template<unsigned TYPE, unsigned B>
 __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
         const int *lists, const int *counts, const int *slots, const char *weights,
         unsigned T, unsigned top_k, unsigned cols, unsigned rows, uint64_t stride, bool up, float clamp) {
     using b16 = __bf16 __attribute__((ext_vector_type(16)));
     using qwen4_rocm::float8;
-    const unsigned e = blockIdx.y, count = counts[e];
-    if (blockIdx.z * (16 * B) >= count) return;
+    // Keep adjacent tiles of the same Nano expert close in the launch grid.
+    constexpr bool nano = TYPE == 39 && B == 2;
+    const unsigned e = nano ? blockIdx.z : blockIdx.y, count = counts[e];
+    const unsigned tile = nano ? blockIdx.y : blockIdx.z;
+    const unsigned tiles = nano ? gridDim.y : gridDim.z;
+    if (tile * (16 * B) >= count) return;
     const int *list = lists + e * T;
     const unsigned slot = slots ? slots[list[0]] : e;
     const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -1526,7 +1544,7 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
     constexpr int nw = TYPE == 10 ? 2 : 1;
     constexpr int nx = TYPE == 10 ? 2 : 3;
     __shared__ __bf16 w[nw][64][40], a[nx][16 * B][40];
-    for (unsigned first = blockIdx.z * (16 * B); first < count; first += 16 * B * gridDim.z) {
+    for (unsigned first = tile * (16 * B); first < count; first += 16 * B * tiles) {
         unsigned src[B];
 #pragma unroll
         for (unsigned b = 0; b < B; b++) {
@@ -1552,7 +1570,43 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
                     }
                 }
             }
-            if (TYPE == 39) {
+            b16 fragments[2];
+            if constexpr (nano) {
+                // Lanes 16 apart need identical WMMA rows. Each reads eight
+                // packed bytes, decodes both nibbles and exchanges half a row.
+                const uint8_t *block = (const uint8_t *)base + (wave * 16 + lane % 16) * stride + (k/32)*17;
+                const float scale = block[0] ? __uint_as_float((unsigned)block[0] << 23) : 0x1p-127f;
+#pragma unroll
+                for (unsigned i = 0; i < 8; i += 4) {
+                    unsigned packed;
+                    __builtin_memcpy(&packed, block + 1 + (lane/16)*8 + i, 4);
+#pragma unroll
+                    for (unsigned half = 0; half < 2; half++) {
+                        const unsigned bits = mxfp4_half_bytes(packed >> (half*4));
+#pragma unroll
+                        for (unsigned j = 0; j < 4; j += 2) {
+                            __bf16 pair[2];
+#pragma unroll
+                            for (unsigned p = 0; p < 2; p++) {
+                                const unsigned byte = (bits >> ((j+p)*8)) & 255u;
+                                pair[p] = (__bf16)(__half2float(__ushort_as_half(byte << 8)) * scale);
+                            }
+                            unsigned own;
+                            __builtin_memcpy(&own, pair, sizeof(own));
+#if defined(__gfx1151__)
+                            const unsigned other = __builtin_amdgcn_permlanex16(
+                                    own, own, 0x76543210, 0xfedcba98, true, false);
+#else
+                            const unsigned other = __shfl_xor(own, 16, 32);
+#endif
+                            const unsigned lo = lane < 16 ? own : other, hi = lane < 16 ? other : own;
+                            char *dst = (char *)&fragments[half] + (i+j)*2;
+                            __builtin_memcpy(dst, &lo, 4);
+                            __builtin_memcpy(dst+16, &hi, 4);
+                        }
+                    }
+                }
+            } else if (TYPE == 39) {
                 // Columns c and c+16 use the two nibbles of the same bytes.
                 // Give both to one lane so it can reuse the packed word and scale.
                 const unsigned c = (tid % 4) * 4;
@@ -1590,7 +1644,8 @@ __global__ __launch_bounds__(128) void expert_wmma(float *out, const float *x,
                         const unsigned wi = TYPE == 10 && j == 2 ? 1 : 0;
                         const unsigned xi = wi ? 0 : j;
                         b16 wr, xr;
-                        __builtin_memcpy(&wr, &w[wi][wave * 16 + lane % 16][i], sizeof(wr));
+                        if constexpr (nano) wr = fragments[i/16];
+                        else __builtin_memcpy(&wr, &w[wi][wave * 16 + lane % 16][i], sizeof(wr));
                         __builtin_memcpy(&xr, &a[xi][16*b + lane % 16][i], sizeof(xr));
                         acc[b][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[b][j]);
                     }
@@ -2126,13 +2181,10 @@ __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
 __device__ __forceinline__ float mxfp4_dot8(const uint8_t *q, float4 lo, float4 hi) {
     float2 w[4];
 #if defined(__HIP_PLATFORM_AMD__)
-    // All eight E2M1 magnitudes have a zero low byte in binary16.
     const uint32_t v = (uint32_t)q[0] | (uint32_t)q[1] << 8 |
                        (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
-    const uint32_t l = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, v & 0x07070707u) |
-                       ((v & 0x08080808u) << 4);
-    const uint32_t h = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, (v >> 4) & 0x07070707u) |
-                       (v & 0x80808080u);
+    const uint32_t l = mxfp4_half_bytes(v);
+    const uint32_t h = mxfp4_half_bytes(v >> 4);
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         w[i].x = __half2float(__ushort_as_half(((l >> (i*8)) & 255) << 8));
@@ -2558,6 +2610,15 @@ static int m5_dsa_select(bool panel,
                 (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
         }
 #ifdef __HIP_PLATFORM_AMD__
+    } else if (n_tokens <= 2 && idx_heads == 4 && idx_head_dim == 128 && top_k == 2048 &&
+               !m5_gpu::g_m5_d_pos0 && !g_quality_mode && !g_ssd_streaming_mode && ds4_rocm_is_gfx1151()) {
+        auto launch = [&](auto n) {
+            m5_gpu::dsa_scores_pair<decltype(n)::value, 4><<<(max_seq + 31u) / 32u, 128, 0, cuda_decode_stream()>>>(
+                (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
+                (const float *)idx_k->ptr, pos0, nullptr, top_k, stride);
+        };
+        if (n_tokens == 1) launch(std::integral_constant<unsigned, 1>{});
+        else launch(std::integral_constant<unsigned, 2>{});
     } else if (n_tokens <= 8 && idx_heads == 8 && idx_head_dim == 128 &&
                (panel || (n_tokens == 1 && !m5_gpu::g_m5_d_pos0 && top_k == 2048u)) && ds4_rocm_is_gfx1151()) {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
@@ -2616,11 +2677,16 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         n_tokens <= 2 &&
 #endif
         m5_gpu::has_bytes(scratch, (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float));
-    const dim3 grid(paired ? n_heads / 2 : n_heads, n_tokens, split ? parts : 1);
-#define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<<grid, head_dim, 0, cuda_decode_stream()>>>( \
+#define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<< \
+        dim3(n_heads / (H), n_tokens, split ? parts : 1), head_dim, 0, cuda_decode_stream()>>>( \
         (float *)(split ? scratch : out)->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr, \
         sel ? (const int32_t *)sel->ptr : NULL, \
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k)
+#ifdef __HIP_PLATFORM_AMD__
+    if (paired && n_heads == 16 && dsa_top_k == 2048 && !g_quality_mode &&
+        !g_ssd_streaming_mode && ds4_rocm_is_gfx1151()) M5_ATTN(4);
+    else
+#endif
     if (paired) M5_ATTN(2);
     else M5_ATTN(1);
 #undef M5_ATTN
@@ -2729,14 +2795,19 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
 #ifdef __HIP_PLATFORM_AMD__
     const bool q2_tiles = type == 10 && !pool && pairs >= 16u * ne && cols % 256 == 0;
     if ((type == 39 || q2_tiles) && ds4_rocm_is_gfx1151() && !g_quality_mode) {
-        const dim3 tiles(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
-        auto launch = [&](auto quant) {
-            m5_gpu::expert_wmma<decltype(quant)::value><<<tiles, 128, 0, cuda_decode_stream()>>>(
-                (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
-                pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp);
-        };
-        if (q2_tiles) launch(std::integral_constant<unsigned, 10>{});
-        else launch(std::integral_constant<unsigned, 39>{});
+        // Nano's resident projections average 40 routes per expert at T=2048.
+        // Keep single tiles for short lists and for streamed expert slots.
+        const bool nano = type == 39 && !pool && ne == 512 && top_k == 10 && pairs >= 16u * ne &&
+            (up ? cols == 768 && rows == 4096 : cols == 4096 && rows == 768);
+        const unsigned split = tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1;
+        const dim3 tiles(rows / 64, nano ? split : ne, nano ? ne : split);
+#define M5_WMMA(Q, B) m5_gpu::expert_wmma<Q, B><<<tiles, 128, 0, cuda_decode_stream()>>>( \
+            (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr, \
+            pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp)
+        if (q2_tiles) M5_WMMA(10, 2);
+        else if (nano) M5_WMMA(39, 2);
+        else M5_WMMA(39, 1);
+#undef M5_WMMA
         return m5_gpu::ok_launch("Mistral 5 expert WMMA");
     }
 #else
@@ -3006,6 +3077,25 @@ extern "C" int ds4_gpu_m5_project_q8_tensor(
     }
     return ds4_mmq_q8_0_project(proj, count, (const float *)x->ptr, tokens, cols, cuda_decode_stream()) == 0 ? 1 : -1;
 }
+#else
+extern "C" int ds4_gpu_m5_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols) {
+    if (cols != 3072 || tokens < 32 || tokens > INT_MAX || !g_cublas_ready ||
+        g_quality_mode || !ds4_rocm_is_gfx1151()) return 0;
+    if ((count != 3 && count != 6) || !out || !offsets || !rows ||
+        !m5_gpu::has_bytes(x, (uint64_t)tokens * cols * sizeof(float))) return -1;
+    const char *weights[6];
+    const uint64_t stride = m5_gpu::row_bytes(8, cols);
+    for (unsigned i = 0; i < count; i++) {
+        if (rows[i] > INT_MAX) return 0;
+        if (!m5_gpu::has_bytes(out[i], (uint64_t)tokens * rows[i] * sizeof(float))) return -1;
+        weights[i] = m5_gpu::weight_ptr(map, size, offsets[i], rows[i] * stride);
+        if (!weights[i]) return -1;
+    }
+    return qwen4_rocm::dense_q8_blas(out, (const float *)x->ptr, weights, tokens, cols, rows, count) ? 1 : -1;
+}
 #endif
 
 #ifdef __HIP_PLATFORM_AMD__
@@ -3192,16 +3282,20 @@ extern "C" int ds4_gpu_m5_dense_gemv_tensor(
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_offset, (uint64_t)out_dim * stride);
     if (!W) return 0;
 #ifdef __HIP_PLATFORM_AMD__
-    if (weight_type == 0 && in_dim == 5632 && out_dim == 512 &&
-        n_tokens >= 820 && n_tokens <= 6144) {
-        if (!g_cublas_ready || g_quality_mode ||
+    if (weight_type == 0 && out_dim == 512 && n_tokens >= 820 &&
+        ((in_dim == 5632 && n_tokens <= 6144) || (in_dim == 3072 && n_tokens <= 2048))) {
+        if (!g_cublas_ready || g_quality_mode || (in_dim == 3072 && g_ssd_streaming_mode) ||
             (((uintptr_t)x->ptr | (uintptr_t)out->ptr | (uintptr_t)W) & 15u))
             return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset,
                                              in_dim, out_dim, x, n_tokens);
         const dim3 grid(16, (n_tokens + 127) / 128);
-        m5_gpu::flash_router_prefill<<<grid, 128, 0, cuda_decode_stream()>>>(
-            (float *)out->ptr, (const float *)W, (const float *)x->ptr, n_tokens);
-        return m5_gpu::ok_launch("Flash prefill router");
+        auto launch = [&](auto width) {
+            m5_gpu::router_prefill<decltype(width)::value><<<grid, 128, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, (const float *)W, (const float *)x->ptr, n_tokens);
+        };
+        if (in_dim == 3072) launch(std::integral_constant<unsigned, 3072>{});
+        else launch(std::integral_constant<unsigned, 5632>{});
+        return m5_gpu::ok_launch("Mistral 5 prefill router");
     }
     if (weight_type == 0 && in_dim == 5632 && out_dim == 512 && n_tokens >= 2 && n_tokens <= 8) {
         m5_gpu::flash_verify_rows(n_tokens, [&](auto n) {
