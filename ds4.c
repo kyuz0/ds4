@@ -74766,17 +74766,21 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m, bool flash,
     const ds4_tensor *w[] = {gdp ? l->m5_gdp_q : l->attn_q, gdp ? l->m5_gdp_k : l->attn_k,
                              gdp ? l->m5_gdp_v : l->attn_v, l->m5_gdp_decay, l->m5_gdp_beta, l->m5_gdp_gate};
 #ifdef DS4_ROCM_BUILD
-    if (flash && w[0]->dim[0] == 5632) {
+    const uint64_t cols = w[0]->dim[0];
+    const bool nano = cols == 3072 && T >= 32 && !g->ssd_streaming;
+    if (nano || (flash && cols == 5632)) {
         uint64_t offs[6];
         uint32_t rows[6];
         bool q8 = true;
         for (uint32_t i = 0; i < n; i++) {
-            q8 = q8 && w[i]->type == DS4_TENSOR_Q8_0 && w[i]->dim[0] == 5632 && w[i]->dim[1] <= UINT32_MAX;
+            q8 = q8 && w[i]->type == DS4_TENSOR_Q8_0 && w[i]->dim[0] == cols && w[i]->dim[1] <= UINT32_MAX;
             offs[i] = w[i]->abs_offset;
             rows[i] = (uint32_t)w[i]->dim[1];
         }
         if (q8) {
-            int rc = ds4_gpu_m5_flash_project_q8_tensor(out, g->normed, m->map, m->size, offs, rows, n, T, 5632);
+            int rc = nano ?
+                ds4_gpu_m5_project_q8_tensor(out, g->normed, m->map, m->size, offs, rows, n, T, 3072) :
+                ds4_gpu_m5_flash_project_q8_tensor(out, g->normed, m->map, m->size, offs, rows, n, T, 5632);
             if (rc) return rc > 0;
         }
     }

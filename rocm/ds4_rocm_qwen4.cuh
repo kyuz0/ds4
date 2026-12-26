@@ -1458,11 +1458,12 @@ __global__ void dense_rescale2(float *out, const float *xs, const float *ws,
     }
 }
 
-static int dense_q8_blas(float *out, const float *x, const char *w,
-        unsigned T, unsigned K, unsigned M) {
-    // Retain the measured row tiling with a 16 MiB packed-weight budget.
+static int dense_q8_blas(ds4_gpu_tensor *const *outputs, const float *x, const char *const *weights,
+        unsigned T, unsigned K, const unsigned *rows, unsigned count) {
+    // Reserve the largest tile up front. Growing scratch between projections
+    // would invalidate the shared half activations and their row scales.
     const unsigned bound = (unsigned)std::max(UINT64_C(1),(UINT64_C(16)<<20)/((uint64_t)K*sizeof(__half)));
-    const unsigned tile = std::min(M,bound >= 64 ? bound/64*64 : bound);
+    const unsigned tile = std::min(*std::max_element(rows,rows+count),bound >= 64 ? bound/64*64 : bound);
     const uint64_t xn = (uint64_t)T*K, wn = (uint64_t)tile*K;
     const uint64_t xbytes = (xn*sizeof(__half)+15)&~UINT64_C(15);
     const uint64_t wbytes = (wn*sizeof(__half)+3)&~UINT64_C(3);
@@ -1474,14 +1475,19 @@ static int dense_q8_blas(float *out, const float *x, const char *w,
     if (!launched()) return 0;
     const float zero = 0, one = 1;
     const uint64_t rb = row_bytes(8,K);
-    for (unsigned r = 0; r < M; r += tile) {
-        const unsigned n = std::min(tile,M-r);
-        pack_half_rows<8><<<n,256,0,0>>>(ws,wh,w+(uint64_t)r*rb,K,rb);
-        if (!launched()) return 0;
-        // Round both scaled Q8 weights and activations to F16.
-        if (!dense_half_product(out+r,wh,xh,n,T,K,M,one,zero,"Qwen Q8 projection")) return 0;
-        dense_rescale2<<<((uint64_t)n*T+255)/256,256,0,0>>>(out+r,xs,ws,n,T,M);
-        if (!launched()) return 0;
+    for (unsigned i = 0; i < count; i++) {
+        float *out = (float *)outputs[i]->ptr;
+        const char *w = weights[i];
+        const unsigned M = rows[i];
+        for (unsigned r = 0; r < M; r += tile) {
+            const unsigned n = std::min(tile,M-r);
+            pack_half_rows<8><<<n,256,0,0>>>(ws,wh,w+(uint64_t)r*rb,K,rb);
+            if (!launched()) return 0;
+            // Round both scaled Q8 weights and activations to F16.
+            if (!dense_half_product(out+r,wh,xh,n,T,K,M,one,zero,"Qwen Q8 projection")) return 0;
+            dense_rescale2<<<((uint64_t)n*T+255)/256,256,0,0>>>(out+r,xs,ws,n,T,M);
+            if (!launched()) return 0;
+        }
     }
     return 1;
 }
@@ -2223,7 +2229,7 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
         return dense_f16_blas((float *)out->ptr,(const float *)x->ptr,(const __half *)w,T,K,M);
     if (type == 8 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
         g_cublas_ready && !g_quality_mode)
-        return dense_q8_blas((float *)out->ptr,(const float *)x->ptr,w,T,K,M);
+        return dense_q8_blas(&out,(const float *)x->ptr,&w,T,K,&M,1);
     if (g_cublas_ready && T >= 32 && K <= INT_MAX && M <= INT_MAX && T <= INT_MAX)
         return dense_blas((float *)out->ptr,(const float *)x->ptr,w,type,T,K,M);
     return matrix_dispatch((float *)out->ptr, (const float *)x->ptr, w, NULL, NULL, NULL,

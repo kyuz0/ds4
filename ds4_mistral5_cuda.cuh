@@ -3027,6 +3027,25 @@ extern "C" int ds4_gpu_m5_project_q8_tensor(
     }
     return ds4_mmq_q8_0_project(proj, count, (const float *)x->ptr, tokens, cols, cuda_decode_stream()) == 0 ? 1 : -1;
 }
+#else
+extern "C" int ds4_gpu_m5_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols) {
+    if (cols != 3072 || tokens < 32 || tokens > INT_MAX || !g_cublas_ready ||
+        g_quality_mode || !ds4_rocm_is_gfx1151()) return 0;
+    if ((count != 3 && count != 6) || !out || !offsets || !rows ||
+        !m5_gpu::has_bytes(x, (uint64_t)tokens * cols * sizeof(float))) return -1;
+    const char *weights[6];
+    const uint64_t stride = m5_gpu::row_bytes(8, cols);
+    for (unsigned i = 0; i < count; i++) {
+        if (rows[i] > INT_MAX) return 0;
+        if (!m5_gpu::has_bytes(out[i], (uint64_t)tokens * rows[i] * sizeof(float))) return -1;
+        weights[i] = m5_gpu::weight_ptr(map, size, offsets[i], rows[i] * stride);
+        if (!weights[i]) return -1;
+    }
+    return qwen4_rocm::dense_q8_blas(out, (const float *)x->ptr, weights, tokens, cols, rows, count) ? 1 : -1;
+}
 #endif
 
 #ifdef __HIP_PLATFORM_AMD__
