@@ -1290,8 +1290,7 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
     if (head_dim == 256u) {
         const uint32_t lane = d % 32, warp = d / 32;
         const uint64_t row = ((uint64_t)t * n_heads + h) * 256u;
-        // With a single KV head, neighbouring queries share every
-        // key and value load. Their two online softmaxes are independent.
+        // Neighbouring queries share K/V loads but keep independent softmaxes.
         float query[H][8], accum[H][8] = {}, peak[H], den[H] = {};
 #pragma unroll
         for (int u = 0; u < H; u++) {
@@ -1326,32 +1325,40 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
                 peak[u] = next;
             }
         }
-        __shared__ float part[H][8][256], high[H][8], weight[H][8];
+        // Reduce four heads in pairs to keep the same LDS footprint as H=2.
+        // All waves must finish reading the first pair before reusing its slots.
+        constexpr int R = H == 4 ? 2 : H;
+        __shared__ float part[R][8][256], high[R][8], weight[R][8];
 #pragma unroll
-        for (int u = 0; u < H; u++) {
-            if (!lane) { high[u][warp] = peak[u]; weight[u][warp] = den[u]; }
+        for (int first_head = 0; first_head < H; first_head += R) {
+            if (first_head) __syncthreads();
 #pragma unroll
-            for (int i = 0; i < 8; i++) part[u][warp][32*i + lane] = accum[u][i];
-        }
-        __syncthreads();
+            for (int u = 0; u < R; u++) {
+                const int head = first_head + u;
+                if (!lane) { high[u][warp] = peak[head]; weight[u][warp] = den[head]; }
 #pragma unroll
-        for (int u = 0; u < H; u++) {
-            float m = high[u][0];
-#pragma unroll
-            for (int i = 1; i < 8; i++) m = fmaxf(m, high[u][i]);
-            float total = 0, val = 0;
-#pragma unroll
-            for (int i = 0; i < 8; i++) {
-                const float a = expf(high[u][i] - m);
-                total += a * weight[u][i];
-                val += a * part[u][i][d];
+                for (int i = 0; i < 8; i++) part[u][warp][32*i + lane] = accum[head][i];
             }
-            if (gridDim.z == 1) {
-                out[row + 256*u + d] = total > 0 ? val / total : 0;
-            } else {
-                float *p = out + (((t * n_heads + h) * gridDim.z + blockIdx.z) * 258u);
-                p[d] = val;
-                if (d == 0) { p[256] = m; p[257] = total; }
+            __syncthreads();
+#pragma unroll
+            for (int u = 0; u < R; u++) {
+                float m = high[u][0];
+#pragma unroll
+                for (int i = 1; i < 8; i++) m = fmaxf(m, high[u][i]);
+                float total = 0, val = 0;
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const float a = expf(high[u][i] - m);
+                    total += a * weight[u][i];
+                    val += a * part[u][i][d];
+                }
+                if (gridDim.z == 1) {
+                    out[row + 256*(first_head + u) + d] = total > 0 ? val / total : 0;
+                } else {
+                    float *p = out + (((t * n_heads + h) * gridDim.z + blockIdx.z) * 258u);
+                    p[d] = val;
+                    if (d == 0) { p[256] = m; p[257] = total; }
+                }
             }
         }
         return;
@@ -2620,11 +2627,16 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         n_tokens <= 2 &&
 #endif
         m5_gpu::has_bytes(scratch, (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float));
-    const dim3 grid(paired ? n_heads / 2 : n_heads, n_tokens, split ? parts : 1);
-#define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<<grid, head_dim, 0, cuda_decode_stream()>>>( \
+#define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<< \
+        dim3(n_heads / (H), n_tokens, split ? parts : 1), head_dim, 0, cuda_decode_stream()>>>( \
         (float *)(split ? scratch : out)->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr, \
         sel ? (const int32_t *)sel->ptr : NULL, \
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k)
+#ifdef __HIP_PLATFORM_AMD__
+    if (paired && n_heads == 16 && dsa_top_k == 2048 && !g_quality_mode &&
+        !g_ssd_streaming_mode && ds4_rocm_is_gfx1151()) M5_ATTN(4);
+    else
+#endif
     if (paired) M5_ATTN(2);
     else M5_ATTN(1);
 #undef M5_ATTN
