@@ -1044,9 +1044,9 @@ __global__ void dsa_scores_prefill(float *scores, const float *qi, const float *
 }
 
 #ifdef __HIP_PLATFORM_AMD__
-/* One wave per head, one lane per key. Stage contiguous key slices,
- * then reuse all 128 components for both positions of an MTP pair. */
-template<unsigned T>
+/* One wave per index head, one lane per key. Stage each key once for
+ * the four Nano or eight Flash heads and all rows of a verifier panel. */
+template<unsigned T, unsigned NH = 8>
 __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
         const float *keys, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t top_k, uint32_t stride) {
@@ -1056,9 +1056,10 @@ __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
     if (end <= top_k || first >= end) return;
     const unsigned lane = threadIdx.x % 32, h = threadIdx.x / 32;
     __shared__ float key[32][129];
-    __shared__ float dots[T][8][32];
+    static_assert(T <= NH);
+    __shared__ float dots[T][NH][32];
 #pragma unroll
-    for (unsigned r = h; r < 32; r += 8) {
+    for (unsigned r = h; r < 32; r += NH) {
         float4 v = {};
         if (first + r < end) v = ((const float4 *)keys)[(uint64_t)(first + r) * 32 + lane];
         key[r][4*lane] = v.x; key[r][4*lane+1] = v.y;
@@ -1069,7 +1070,7 @@ __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
 #pragma unroll 4
     for (unsigned d = 0; d < 128; d++) {
 #pragma unroll
-        for (unsigned t = 0; t < T; t++) p[t] += qi[(t*8+h)*128+d] * key[lane][d];
+        for (unsigned t = 0; t < T; t++) p[t] += qi[(t*NH+h)*128+d] * key[lane][d];
     }
 #pragma unroll
     for (unsigned t = 0; t < T; t++) dots[t][h][lane] = p[t];
@@ -1078,9 +1079,9 @@ __global__ void dsa_scores_pair(float *scores, const float *qi, const float *wi,
     if (h >= T || j > pos0 + h || pos0 + h < top_k) return;
     float s = 0;
 #pragma unroll
-    for (unsigned i = 0; i < 8; i++) {
+    for (unsigned i = 0; i < NH; i++) {
         const float dotp = dots[h][i][lane];
-        if (dotp > 0.0f) s += wi[h*8+i] * dotp;
+        if (dotp > 0.0f) s += wi[h*NH+i] * dotp;
     }
     scores[(uint64_t)h * stride + j] = s;
 }
@@ -2609,6 +2610,15 @@ static int m5_dsa_select(bool panel,
                 (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
         }
 #ifdef __HIP_PLATFORM_AMD__
+    } else if (n_tokens <= 2 && idx_heads == 4 && idx_head_dim == 128 && top_k == 2048 &&
+               !m5_gpu::g_m5_d_pos0 && !g_quality_mode && !g_ssd_streaming_mode && ds4_rocm_is_gfx1151()) {
+        auto launch = [&](auto n) {
+            m5_gpu::dsa_scores_pair<decltype(n)::value, 4><<<(max_seq + 31u) / 32u, 128, 0, cuda_decode_stream()>>>(
+                (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
+                (const float *)idx_k->ptr, pos0, nullptr, top_k, stride);
+        };
+        if (n_tokens == 1) launch(std::integral_constant<unsigned, 1>{});
+        else launch(std::integral_constant<unsigned, 2>{});
     } else if (n_tokens <= 8 && idx_heads == 8 && idx_head_dim == 128 &&
                (panel || (n_tokens == 1 && !m5_gpu::g_m5_d_pos0 && top_k == 2048u)) && ds4_rocm_is_gfx1151()) {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
