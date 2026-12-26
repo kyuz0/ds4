@@ -74729,10 +74729,12 @@ static bool m5_dense_mm(bool flash DS4_MAYBE_UNUSED, ds4_gpu_tensor *out, const 
     case DS4_TENSOR_F16:
         rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
-    case DS4_TENSOR_F32:
+    case DS4_TENSOR_F32: {
 #ifdef DS4_ROCM_BUILD
-        if (in_dim == 5632 && out_dim == 512 &&
-            (T == 2 || (flash && ((T > 2 && T <= M5_FLASH_VERIFY_MAX) || (T >= 820 && T <= 6144))))) {
+        const bool nano_router = in_dim == 3072 && T >= 820 && T <= 2048;
+        const bool flash_router = in_dim == 5632 &&
+            (T == 2 || (flash && ((T > 2 && T <= M5_FLASH_VERIFY_MAX) || (T >= 820 && T <= 6144))));
+        if (out_dim == 512 && (nano_router || flash_router)) {
             rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
                                               w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
             break;
@@ -74740,6 +74742,7 @@ static bool m5_dense_mm(bool flash DS4_MAYBE_UNUSED, ds4_gpu_tensor *out, const 
 #endif
         rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
+    }
     case DS4_TENSOR_Q4_0:
     case DS4_TENSOR_Q4_K:
         rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, T);

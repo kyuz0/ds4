@@ -430,14 +430,13 @@ static void flash_verify_rows(unsigned rows, F launch) {
     }
 }
 
-/* Flash router, 512 experts by 5632 channels. Match the FP32 library's
- * circular dot order within each group of 32 experts. A thread computes
- * four experts by eight tokens, alternating between two K tiles. */
+/* Nano and Flash have 512 experts. A thread computes four experts by
+ * eight tokens, keeping the circular traversal of the Flash FP32 product. */
+template<unsigned K>
 __global__ __launch_bounds__(128)
-void flash_router_prefill(float *__restrict__ out, const float *__restrict__ w,
-                          const float *__restrict__ x, unsigned T) {
+void router_prefill(float *__restrict__ out, const float *__restrict__ w,
+                    const float *__restrict__ x, unsigned T) {
 #pragma clang fp reassociate(off)
-    constexpr unsigned K = 5632;
     const unsigned tid = threadIdx.x;
     const unsigned first = blockIdx.y * 128;
     const unsigned expert = blockIdx.x * 32;
@@ -3273,16 +3272,20 @@ extern "C" int ds4_gpu_m5_dense_gemv_tensor(
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_offset, (uint64_t)out_dim * stride);
     if (!W) return 0;
 #ifdef __HIP_PLATFORM_AMD__
-    if (weight_type == 0 && in_dim == 5632 && out_dim == 512 &&
-        n_tokens >= 820 && n_tokens <= 6144) {
-        if (!g_cublas_ready || g_quality_mode ||
+    if (weight_type == 0 && out_dim == 512 && n_tokens >= 820 &&
+        ((in_dim == 5632 && n_tokens <= 6144) || (in_dim == 3072 && n_tokens <= 2048))) {
+        if (!g_cublas_ready || g_quality_mode || (in_dim == 3072 && g_ssd_streaming_mode) ||
             (((uintptr_t)x->ptr | (uintptr_t)out->ptr | (uintptr_t)W) & 15u))
             return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset,
                                              in_dim, out_dim, x, n_tokens);
         const dim3 grid(16, (n_tokens + 127) / 128);
-        m5_gpu::flash_router_prefill<<<grid, 128, 0, cuda_decode_stream()>>>(
-            (float *)out->ptr, (const float *)W, (const float *)x->ptr, n_tokens);
-        return m5_gpu::ok_launch("Flash prefill router");
+        auto launch = [&](auto width) {
+            m5_gpu::router_prefill<decltype(width)::value><<<grid, 128, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, (const float *)W, (const float *)x->ptr, n_tokens);
+        };
+        if (in_dim == 3072) launch(std::integral_constant<unsigned, 3072>{});
+        else launch(std::integral_constant<unsigned, 5632>{});
+        return m5_gpu::ok_launch("Mistral 5 prefill router");
     }
     if (weight_type == 0 && in_dim == 5632 && out_dim == 512 && n_tokens >= 2 && n_tokens <= 8) {
         m5_gpu::flash_verify_rows(n_tokens, [&](auto n) {
