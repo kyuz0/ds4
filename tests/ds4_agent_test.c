@@ -799,6 +799,58 @@ static void test_observation_error_is_not_context_exhaustion(void) {
     ds4_tokens_free(&worker.transcript);
 }
 
+/* A resumed headless response can continue in the middle of a C declaration. */
+static void test_compaction_output(void) {
+    agent_tail_capture capture = {.cap = 128};
+    agent_token_renderer r = {.capture = &capture};
+    const char *before = "int value_35(void", *after = "){return 1225;}";
+    renderer_process(&r, before, strlen(before), false);
+    renderer_flush(&r);
+    r = (agent_token_renderer){.capture = &capture};
+    renderer_process(&r, after, strlen(after), false);
+    renderer_finish(&r);
+    char *out = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(!strcmp(out, "int value_35(void){return 1225;}\n\n"));
+    free(out);
+}
+
+static void test_compaction_thinking(void) {
+    enum { OPEN = 256, CLOSE = 257 };
+    agent_compact_output out = {.think_start = OPEN, .think_end = CLOSE};
+    int budget = agent_compact_summary_budget(4096);
+
+    /* A whole summary's worth of reasoning must leave the budget intact. */
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, OPEN));
+    for (int i = 0; i < budget; i++)
+        AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, 'x'));
+    AGENT_TEST_ASSERT(out.thinking && out.visible == 0);
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, CLOSE));
+    AGENT_TEST_ASSERT(!out.thinking && out.hidden == budget + 2);
+
+    /* Only native controls open a block. Literal text and summary tokens on
+     * either side of a second block must survive. */
+    int tokens[] = {'[', 'T', 'H', 'I', 'N', 'K', ']', OPEN, 'x', CLOSE, '!'};
+    char text[sizeof(tokens) / sizeof(tokens[0]) + 1] = {0};
+    int n = 0;
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+        if (agent_compact_keep_token(&out, tokens[i])) text[n++] = (char)tokens[i];
+    }
+    AGENT_TEST_ASSERT(!strcmp(text, "[THINK]!"));
+    AGENT_TEST_ASSERT(out.visible == n && out.hidden == budget + 5);
+}
+
+static void test_tool_headroom(void) {
+    /* At 102667 tokens the old 85% threshold let the agent start a
+     * 24k-token call after a 14k-token one, then throw it away. */
+    int ctx = 131072, remaining = ctx - 102667;
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 14282, INT_MAX, 4500) > remaining);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 100, INT_MAX, 4500) == 4700);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 14282, 512, 4500) == 5012);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, INT_MAX, INT_MAX, 4500) == ctx / 4);
+    AGENT_TEST_ASSERT(agent_tool_headroom(4096, 2000, INT_MAX, 1100) == 1100);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 0, INT_MAX, 4500) == 4500);
+}
+
 static void test_compaction_boundaries(void) {
     agent_dsml_parser parser = {.state = AGENT_DSML_SEARCH};
     agent_stream_renderer stream = {.parser = &parser};
@@ -813,18 +865,63 @@ static void test_compaction_boundaries(void) {
     stream.dsml_active = false;
     parser.state = AGENT_DSML_PARAM_VALUE;
     AGENT_TEST_ASSERT(!agent_stream_compaction_needs_lookahead(&stream));
+    int user = 42, assistant = 43, wrapped[] = {71, 72};
+    agent_chat_headers h = {0};
+    h.header[AGENT_ROLE_USER] = (ds4_tokens){.v = &user, .len = 1};
+    h.header[AGENT_ROLE_ASSISTANT] = (ds4_tokens){.v = &assistant, .len = 1};
+    h.wrapped_tool = (ds4_tokens){.v = wrapped, .len = 2};
     int data[1000] = {0};
     ds4_tokens tokens = {.v = data, .len = 1000};
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 900);
-    data[850] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 850);
-    data[950] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 950);
-    data[850] = data[950] = 0;
-    data[799] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 900);
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 150, 100, 100, 42) == 100);
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, -1) == 900);
+    AGENT_TEST_ASSERT(agent_compact_tail_budget(131072) == 13107);
+    AGENT_TEST_ASSERT(agent_compact_tail_budget(1000000) == 50000);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 900);
+    data[850] = user;
+    data[893] = assistant;
+    data[998] = user;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 850);
+    memset(data, 0, sizeof(data));
+    data[799] = user;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 900);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 850, 100, &h) == 850);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 950, 1000, 100, &h) == 950);
+
+    /* A long DeepSeek turn with many intervening user-wrapped tool results.
+     * Both the result at the target and the one at the end need their calls. */
+    for (int i = 810; i < 980; i += 40) {
+        data[i] = assistant;
+        data[i+10] = user;
+        memcpy(data + i+11, wrapped, sizeof(wrapped));
+    }
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 890);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 885, 100, &h) == 850);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 75, &h) == 930);
+    memset(data, 0, sizeof(data));
+    int chatml[] = {50, 51, 52};
+    ds4_tokens header = {.v = chatml, .len = 3};
+    h.header[AGENT_ROLE_USER] = header;
+    memcpy(data + 875, chatml, sizeof(chatml));
+    data[945] = data[999] = chatml[0]; /* another role and a truncated header */
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 875);
+    AGENT_TEST_ASSERT(agent_role_at(&h, data + 875, 3) == AGENT_ROLE_USER);
+    AGENT_TEST_ASSERT(agent_role_at(&h, data + 999, 1) == AGENT_ROLE_OTHER);
+    memcpy(data + 895, chatml, sizeof(chatml));
+    memcpy(data + 898, wrapped, sizeof(wrapped));
+    data[917] = assistant;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 917);
+    memset(data, 0, sizeof(data));
+    int end = 60;
+    h.mistral_result_end = (ds4_tokens){.v = &end, .len = 1};
+    data[899] = assistant; /* [/INST] is part of the user turn. */
+    data[912] = end;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 913);
+    h = (agent_chat_headers){0};
+    h.header[AGENT_ROLE_ASSISTANT] = header;
+    memcpy(data + 875, chatml, sizeof(chatml));
+    memcpy(data + 930, chatml, sizeof(chatml));
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 875);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 80, &h) == 930);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 910, 80, &h) == 875);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 850, 100, &h) == 850);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(4096) == 512);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(100000) == 4096);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(1024) == 256);
@@ -1070,6 +1167,9 @@ int main(int argc, char **argv) {
     ds4_agent_unit_tests_run();
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
+    test_compaction_output();
+    test_compaction_thinking();
+    test_tool_headroom();
     test_compaction_boundaries();
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();
